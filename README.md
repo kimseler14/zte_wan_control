@@ -56,18 +56,18 @@ You can run the tool as a background API server, which allows you to control the
 ```
 
 #### API Endpoints
-Once the API is running, you can make HTTP GET/POST requests:
+Once the API is running, you can make HTTP GET or POST requests:
 
 - `GET http://localhost:8000/status`
   Returns: `{"success": true, "status": "Enabled"}`
 
-- `POST http://localhost:8000/disable`
+- `GET / POST http://localhost:8000/disable`
   Returns: `{"success": true}`
 
-- `POST http://localhost:8000/enable`
+- `GET / POST http://localhost:8000/enable`
   Returns: `{"success": true}`
 
-- `POST http://localhost:8000/reconnect`
+- `GET / POST http://localhost:8000/reconnect`
   Returns: `{"success": true}`
 
 ### Desktop Shortcuts
@@ -76,7 +76,7 @@ You can easily create shortcuts to control your router with one click:
 - **Windows**: Right-click on your desktop -> New -> Shortcut. Put the path to the executable and add your arguments (e.g. `C:\path\to\zte_wan_control.exe reconnect`).
 - **Linux**: Create a `.desktop` file or a simple bash script that calls `./zte_wan_control reconnect`.
 
-Alternatively, keep the API running in the background and create shortcuts that just run `curl -X POST http://localhost:8000/reconnect`.
+Alternatively, keep the API running in the background and create shortcuts that just open `http://localhost:8000/reconnect` in your browser, or run `curl http://localhost:8000/reconnect`.
 
 ## Disclaimer
 This project is not affiliated with ZTE or Turk Telekom. Use at your own risk.

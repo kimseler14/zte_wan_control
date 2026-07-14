@@ -258,6 +258,12 @@ class ZTEAPIHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(response).encode())
 
     def do_GET(self):
+        self.handle_request()
+
+    def do_POST(self):
+        self.handle_request()
+
+    def handle_request(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == '/status':
             try:
@@ -265,12 +271,7 @@ class ZTEAPIHandler(BaseHTTPRequestHandler):
                 self._send_response(True, {"status": status})
             except Exception as e:
                 self._send_response(False, {"error": str(e)}, 500)
-        else:
-            self._send_response(False, {"error": "Not found"}, 404)
-
-    def do_POST(self):
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == '/enable':
+        elif parsed.path == '/enable':
             success = toggle_wan(self.server.zte_ip, self.server.zte_user, self.server.zte_password, enable=True)
             self._send_response(success)
         elif parsed.path == '/disable':

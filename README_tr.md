@@ -56,18 +56,18 @@ Aracı arka planda bir API sunucusu olarak çalıştırabilir ve modeminizi basi
 ```
 
 #### API Uç Noktaları (Endpoints)
-API çalışırken aşağıdaki HTTP GET/POST isteklerini atabilirsiniz:
+API çalışırken aşağıdaki HTTP GET veya POST isteklerini atabilirsiniz:
 
 - `GET http://localhost:8000/status`
   Dönen Yanıt: `{"success": true, "status": "Enabled"}`
 
-- `POST http://localhost:8000/disable`
+- `GET / POST http://localhost:8000/disable`
   Dönen Yanıt: `{"success": true}`
 
-- `POST http://localhost:8000/enable`
+- `GET / POST http://localhost:8000/enable`
   Dönen Yanıt: `{"success": true}`
 
-- `POST http://localhost:8000/reconnect`
+- `GET / POST http://localhost:8000/reconnect`
   Dönen Yanıt: `{"success": true}`
 
 ### Masaüstü Kısayolları Oluşturma
@@ -76,7 +76,7 @@ Modeminizi tek tıkla kontrol etmek için masaüstü kısayolları oluşturabili
 - **Windows**: Masaüstüne sağ tıklayın -> Yeni -> Kısayol. İndirdiğiniz `.exe` dosyasının yolunu seçin ve sonuna parametreyi ekleyin (örnek: `C:\yol\zte_wan_control.exe reconnect`).
 - **Linux**: Bir `.desktop` dosyası veya `./zte_wan_control reconnect` komutunu çalıştıran basit bir bash script oluşturabilirsiniz.
 
-Alternatif olarak, API sunucusunu arka planda açık bırakıp sadece `curl -X POST http://localhost:8000/reconnect` çalıştıran bir kısayol da yapabilirsiniz.
+Alternatif olarak, API sunucusunu arka planda açık bırakıp tarayıcınızdan sadece `http://localhost:8000/reconnect` adresine giden bir kısayol oluşturabilir veya `curl http://localhost:8000/reconnect` komutunu çalıştırabilirsiniz.
 
 ## Yasal Uyarı
 Bu projenin ZTE veya Türk Telekom ile hiçbir resmi bağlantısı yoktur. Kullanım riski tamamen size aittir.
