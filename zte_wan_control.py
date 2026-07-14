@@ -243,6 +243,86 @@ def get_status(ip, username, password, quiet=False):
 import json
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import socket
+
+def get_public_ip(quiet=False):
+    """Fetches public IP address from ipify API."""
+    try:
+        r = requests.get('https://api.ipify.org?format=json', timeout=5)
+        return r.json().get('ip')
+    except Exception:
+        return None
+
+def check_internet_connectivity(host="8.8.8.8", port=53, retries=5, delay=2, quiet=False):
+    """Checks internet connectivity by attempting a TCP connection to Google DNS."""
+    for i in range(retries):
+        if not quiet:
+            print(f"[*] Checking internet connectivity (Attempt {i+1}/{retries})...")
+        try:
+            socket.setdefaulttimeout(3)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.connect((host, port))
+            if not quiet:
+                print("[+] Internet connectivity verified.")
+            return True
+        except OSError:
+            pass
+        time.sleep(delay)
+    if not quiet:
+        print("[-] Internet connectivity check failed.")
+    return False
+
+def reconnect_wan(ip, username, password, delay, quiet=False):
+    if not quiet:
+        print("[*] Starting WAN reconnect sequence (IP renewal)...")
+        
+    old_ip = get_public_ip(quiet)
+    if not quiet:
+        if old_ip:
+            print(f"[*] Current Public IP: {old_ip}")
+        else:
+            print("[-] Could not retrieve current Public IP.")
+
+    success_disable = toggle_wan(ip, username, password, enable=False)
+    if not success_disable:
+        if not quiet:
+            print("[-] Reconnect aborted because disabling WAN failed.", file=sys.stderr)
+        return {"success": False, "error": "Failed to disable WAN"}
+
+    if not quiet:
+        print(f"[*] Waiting {delay} seconds for connection to tear down...")
+    time.sleep(delay)
+
+    success_enable = toggle_wan(ip, username, password, enable=True)
+    if not success_enable:
+        if not quiet:
+            print("[-] Enabling WAN failed.", file=sys.stderr)
+        return {"success": False, "error": "Failed to enable WAN"}
+
+    if not quiet:
+        print("[*] Waiting 5 seconds for router to establish connection...")
+    time.sleep(5)
+    
+    connected = check_internet_connectivity(quiet=quiet)
+    new_ip = get_public_ip(quiet)
+    
+    if not quiet:
+        if new_ip:
+            print(f"[*] New Public IP: {new_ip}")
+            if old_ip and new_ip != old_ip:
+                print("[+] IP address successfully changed!")
+            elif old_ip and new_ip == old_ip:
+                print("[-] IP address did NOT change.")
+        else:
+            print("[-] Could not retrieve new Public IP.")
+            
+    return {
+        "success": True,
+        "old_ip": old_ip,
+        "new_ip": new_ip,
+        "ip_changed": (old_ip != new_ip) if (old_ip and new_ip) else None,
+        "internet_connected": connected
+    }
 
 class ZTEAPIHandler(BaseHTTPRequestHandler):
     def _send_response(self, success, data=None, status_code=200):
@@ -278,11 +358,8 @@ class ZTEAPIHandler(BaseHTTPRequestHandler):
             success = toggle_wan(self.server.zte_ip, self.server.zte_user, self.server.zte_password, enable=False)
             self._send_response(success)
         elif parsed.path == '/reconnect':
-            success = toggle_wan(self.server.zte_ip, self.server.zte_user, self.server.zte_password, enable=False)
-            if success:
-                time.sleep(self.server.zte_delay)
-                success = toggle_wan(self.server.zte_ip, self.server.zte_user, self.server.zte_password, enable=True)
-            self._send_response(success)
+            result = reconnect_wan(self.server.zte_ip, self.server.zte_user, self.server.zte_password, self.server.zte_delay, quiet=True)
+            self._send_response(result.get("success", False), result)
         else:
             self._send_response(False, {"error": "Not found"}, 404)
 
@@ -320,13 +397,7 @@ def main():
     elif args.action == "disable":
         toggle_wan(args.ip, args.user, args.password, enable=False)
     elif args.action == "reconnect":
-        print("[*] Starting WAN reconnect sequence (IP renewal)...")
-        if toggle_wan(args.ip, args.user, args.password, enable=False):
-            print(f"[*] Waiting {args.delay} seconds for connection to tear down...")
-            time.sleep(args.delay)
-            toggle_wan(args.ip, args.user, args.password, enable=True)
-        else:
-            print("[-] Reconnect aborted because disabling WAN failed.", file=sys.stderr)
+        reconnect_wan(args.ip, args.user, args.password, args.delay, quiet=False)
     elif args.action == "api":
         run_api(args.ip, args.user, args.password, args.delay, args.port)
 
