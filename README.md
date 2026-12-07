@@ -11,7 +11,8 @@ A lightweight, cross-platform CLI and API tool to control the WAN (Internet) con
 - **Reconnect**: Automatically disable and re-enable the WAN connection to get a new IP address.
 - **Local API Server**: Run a lightweight HTTP API server to control your router from other apps, scripts, or shortcuts.
 - **Session Bypass**: Automatically bypasses mandatory password change prompts (common on Turk Telekom routers).
-- **Cross-Platform**: Works on Linux, Windows, and macOS. Available as standalone compiled executables!
+- **Windows System Tray App**: Run in the background with a system tray icon (bottom-right) for one-click IP renewal, WAN enable/disable, live public IP display & copy, settings dialog, local API toggle, and Windows startup integration.
+- **Cross-Platform**: Works on Linux, Windows (7/8/8.1/10/11), and macOS. Available as standalone compiled executables!
 
 ## Download & Installation
 
@@ -27,6 +28,22 @@ python zte_wan_control.py --help
 ```
 
 ## Usage
+
+### Windows System Tray Mode (GUI)
+
+Double-clicking `ZTEWanControl.exe` (or running `python zte_wan_control.py` with no arguments / `tray`) launches the Windows System Tray icon in the bottom-right notification area:
+
+- **IP Değiştir (Yeniden Bağlan)**: One-click WAN reconnect to obtain a new public IP with toast notification (`Old IP -> New IP`).
+- **Güncel IP'yi Kopyala / Yenile**: View your current public IP & WAN status and copy the IP to the clipboard.
+- **İnterneti Aç / Kapat**: Enable or disable WAN directly from the tray menu.
+- **Yerel API Sunucusu**: Toggle the local HTTP API server (`127.0.0.1:<port>`) on/off.
+- **Ayarlar...**: Configure router IP, username, password, reconnect delay, API port, and startup options (persisted in `%APPDATA%\ZTEWanControl\config.json`).
+- **Windows ile Başlat**: Toggle automatic startup with Windows (current user, no admin rights required).
+
+To build and install `ZTEWanControl.exe` locally on Windows:
+```powershell
+.\build_windows.ps1 -Install -StartAfterInstall
+```
 
 ### Command Line Interface (CLI)
 

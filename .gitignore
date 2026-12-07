@@ -23,5 +23,7 @@ wheels/
 env/
 venv/
 ENV/
+# Installer / PyInstaller specs
+*.spec
 env.bak/
 venv.bak/

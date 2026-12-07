@@ -11,7 +11,8 @@ ZTE marka modemlerin (özellikle Türk Telekom ZTE modemlerinde test edilmiştir
 - **Yeniden Bağlan (Reconnect)**: Dinamik IP adresinizi yenilemek için bağlantıyı otomatik olarak kesip yeniden açın. Modem resetlemeye göre çok daha hızlıdır!
 - **Yerel API Sunucusu**: Diğer uygulamalardan, scriptlerden veya masaüstü kısayollarından modeminizi kontrol etmek için hafif bir HTTP API sunucusu çalıştırın.
 - **Zorunlu Şifre Ekranını Atlama**: Türk Telekom modemlerinde sıkça karşılaşılan "Şifrenizi Değiştirin" ekranını otomatik olarak atlar.
-- **Çapraz Platform**: Linux, Windows ve macOS üzerinde çalışır. Bağımsız çalıştırılabilir (exe/bin) dosyaları mevcuttur!
+- **Windows Sistem Tepsisi (System Tray)**: Sağ altta (bildirim alanında) çalışan simge ile tek tıkla IP değiştirme, WAN açma/kapatma, güncel IP görüntüleme ve kopyalama, ayarlar penceresi, yerel API sunucusu ve Windows ile otomatik başlatma desteği.
+- **Çapraz Platform**: Linux, Windows (7/8/8.1/10/11) ve macOS üzerinde çalışır. Bağımsız çalıştırılabilir (exe/bin) dosyaları mevcuttur!
 
 ## İndirme ve Kurulum
 
@@ -27,6 +28,22 @@ python zte_wan_control.py --help
 ```
 
 ## Kullanım
+
+### Windows Sistem Tepsisi (Sağ Alt İkon) Modu
+
+`ZTEWanControl.exe` dosyasına çift tıkladığınızda (veya parametresiz / `tray` parametresiyle çalıştırdığınızda) sağ alt bildirim alanında simge olarak açılır:
+
+- **IP Değiştir (Yeniden Bağlan)**: Tek tıkla WAN bağlantısını kesip yeniden bağlayarak yeni IP alır ve bildirim gösterir (`Eski IP -> Yeni IP`).
+- **Güncel IP'yi Kopyala / Durumu Yenile**: Anlık dış IP adresinizi ve WAN durumunu gösterir, tek tıkla panoya kopyalar.
+- **İnterneti Aç / Kapat**: Modem WAN bağlantısını menüden açıp kapatır.
+- **Yerel API Sunucusu**: Yerel HTTP API sunucusunu (`127.0.0.1:<port>`) arka planda açıp kapatır.
+- **Ayarlar...**: Modem IP, kullanıcı adı, şifre, bekleme süresi, API portu ve başlangıç ayarlarını kaydeder (`%APPDATA%\ZTEWanControl\config.json`).
+- **Windows ile Başlat**: Yönetici izni gerektirmeden Windows açılışında otomatik çalışmayı açıp kapatır.
+
+Windows'ta `.exe` dosyasını kendiniz derleyip kurmak için:
+```powershell
+.\build_windows.ps1 -Install -StartAfterInstall
+```
 
 ### Komut Satırı (CLI)
 

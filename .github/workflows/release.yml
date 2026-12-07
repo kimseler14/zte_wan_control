@@ -12,13 +12,6 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
-        include:
-          - os: ubuntu-latest
-            artifact_name: zte_wan_control-linux
-            asset_name: zte_wan_control-linux
-          - os: windows-latest
-            artifact_name: zte_wan_control-windows.exe
-            asset_name: zte_wan_control-windows.exe
 
     steps:
     - uses: actions/checkout@v4
@@ -26,7 +19,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
+        python-version: '3.12'
 
     - name: Install dependencies
       run: |
@@ -34,15 +27,25 @@ jobs:
         pip install -r requirements.txt
         pip install pyinstaller
 
-    - name: Build with PyInstaller
+    - name: Build Linux CLI binary
+      if: runner.os == 'Linux'
       run: |
-        pyinstaller --onefile --name ${{ matrix.asset_name }} zte_wan_control.py
+        pyinstaller --onefile --name zte_wan_control-linux zte_wan_control.py
+
+    - name: Build Windows Tray & CLI executables
+      if: runner.os == 'Windows'
+      run: |
+        python make_icon.py
+        pyinstaller --noconfirm --onefile --windowed --name ZTEWanControl-windows --icon assets/zte_wan.ico --manifest windows.manifest --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder zte_wan_control.py
+        pyinstaller --noconfirm --onefile --name zte_wan_control-windows-cli --icon assets/zte_wan.ico --manifest windows.manifest zte_wan_control.py
 
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: ${{ matrix.artifact_name }}
-        path: dist/${{ matrix.asset_name }}*
+        name: release-${{ runner.os }}
+        path: |
+          dist/zte_wan_control*
+          dist/ZTEWanControl*
 
   release:
     name: Create Release
@@ -61,7 +64,7 @@ jobs:
     - name: Prepare Release Assets
       run: |
         mkdir release_assets
-        find artifacts -type f -name "zte_wan_control*" -exec cp {} release_assets/ \;
+        find artifacts -type f \( -name "zte_wan_control*" -o -name "ZTEWanControl*" \) -exec cp {} release_assets/ \;
         ls -la release_assets/
 
     - name: Create Release
