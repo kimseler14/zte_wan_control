@@ -19,6 +19,7 @@ pyinstaller --noconfirm --clean `
     --manifest windows.manifest `
     --hidden-import pystray._win32 `
     --hidden-import PIL._tkinter_finder `
+    --hidden-import PIL.ImageTk `
     zte_wan_control.py
 
 if ($LASTEXITCODE -ne 0) {

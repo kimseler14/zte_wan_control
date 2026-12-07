@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+from datetime import datetime
 import json
 import os
 import sys
@@ -14,7 +15,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 import pystray
 from pystray import MenuItem as Item
 
@@ -128,6 +129,19 @@ def get_config_path() -> Path:
     return Path.home() / ".config" / "zte_wan_control" / "config.json"
 
 
+def log_error(context: str) -> None:
+    """Append a timestamped traceback to error.log."""
+    try:
+        log_path = get_config_path().parent / "error.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        entry = f"[{stamp}] {context}\n{traceback.format_exc()}\n"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(entry)
+    except Exception:
+        pass
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     path = get_config_path()
@@ -228,7 +242,7 @@ def create_tray_image(state: str = "ready", size: int = 64) -> Image.Image:
 
 
 def copy_to_clipboard(text: str) -> bool:
-    """Copy text to Windows clipboard cleanly using Win32 API or Tk fallback."""
+    """Copy text to Windows clipboard cleanly using Win32 API."""
     if not text:
         return False
     if sys.platform == "win32":
@@ -253,16 +267,7 @@ def copy_to_clipboard(text: str) -> bool:
                 kernel32.GlobalFree(h_mem)
         except Exception:
             pass
-    try:
-        root = tk.Tk()
-        root.withdraw()
-        root.clipboard_clear()
-        root.clipboard_append(text)
-        root.update()
-        root.destroy()
-        return True
-    except Exception:
-        return False
+    return False
 
 
 class TrayController:
@@ -273,15 +278,12 @@ class TrayController:
         self.wan_status: str = "Bilinmiyor"
         self.busy: bool = False
         self._op_lock = threading.Lock()
-        self._settings_open = False
-        self._settings_lock = threading.Lock()
-        self._panel_open = False
-        self._panel_lock = threading.Lock()
-        self._panel_root: tk.Tk | None = None
         self._stop_event = threading.Event()
         self._api_server: HTTPServer | None = None
         self._api_thread: threading.Thread | None = None
         self._api_lock = threading.Lock()
+        self._settings_win: tk.Toplevel | None = None
+
         self._icons = {state: create_tray_image(state) for state in STATE_COLORS}
         self.icon = pystray.Icon(
             "zte_wan_control",
@@ -289,6 +291,117 @@ class TrayController:
             self._build_tooltip(),
             menu=self._build_menu(),
         )
+
+        # Build the Control Panel on the main thread (Tkinter requires main thread on Windows)
+        self.root = tk.Tk()
+        self.root.title(APP_NAME)
+        self.root.resizable(False, False)
+        self.root.protocol("WM_DELETE_WINDOW", self.hide_panel)
+
+        try:
+            self._tk_icon = ImageTk.PhotoImage(self._icons["ready"])
+            self.root.iconphoto(True, self._tk_icon)
+        except Exception:
+            self._tk_icon = None
+
+        self._build_control_panel()
+
+        if self.start_minimized:
+            self.root.withdraw()
+        else:
+            self.show_panel()
+
+        self.root.after(500, self._poll_ui)
+
+    def _build_control_panel(self) -> None:
+        frame = ttk.Frame(self.root, padding=16)
+        frame.grid(row=0, column=0, sticky="nsew")
+
+        self._ip_var = tk.StringVar(value=f"Dış IP: {self.public_ip}")
+        self._wan_var = tk.StringVar(value=f"WAN Durumu: {self._translate_wan_status(self.wan_status)}")
+        self._state_var = tk.StringVar(value="Durum: Hazır")
+
+        ttk.Label(frame, text=APP_NAME, font=("Segoe UI", 12, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+        ttk.Label(frame, textvariable=self._ip_var, font=("Segoe UI", 10)).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=2
+        )
+        ttk.Label(frame, textvariable=self._wan_var, font=("Segoe UI", 10)).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=2
+        )
+        ttk.Label(frame, textvariable=self._state_var, foreground="#555555").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(2, 12)
+        )
+
+        self._reconnect_btn = ttk.Button(
+            frame,
+            text="IP Değiştir (Yeniden Bağlan)",
+            command=self.on_reconnect,
+        )
+        self._reconnect_btn.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8), ipady=4)
+
+        row_btns1 = ttk.Frame(frame)
+        row_btns1.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Button(row_btns1, text="IP Kopyala", command=self.on_copy_ip, width=16).pack(side="left", padx=(0, 6))
+        ttk.Button(row_btns1, text="Yenile", command=self.on_refresh, width=16).pack(side="left")
+
+        row_btns2 = ttk.Frame(frame)
+        row_btns2.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        ttk.Button(row_btns2, text="İnterneti Aç", command=self.on_enable, width=16).pack(side="left", padx=(0, 6))
+        ttk.Button(row_btns2, text="İnterneti Kapat", command=self.on_disable, width=16).pack(side="left")
+
+        row_btns3 = ttk.Frame(frame)
+        row_btns3.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        ttk.Button(row_btns3, text="Ayarlar...", command=self.on_open_settings, width=16).pack(side="left", padx=(0, 6))
+        ttk.Button(row_btns3, text="Tepsiye Gizle", command=self.hide_panel, width=16).pack(side="left")
+
+        ttk.Label(
+            frame,
+            text="Pencereyi kapattığınızda uygulama sağ alt sistem tepsisinde çalışmaya devam eder.",
+            font=("Segoe UI", 8),
+            foreground="#666666",
+            wraplength=260,
+        ).grid(row=8, column=0, columnspan=2, sticky="w")
+
+        self.root.update_idletasks()
+        w = self.root.winfo_width()
+        h = self.root.winfo_height()
+        x = (self.root.winfo_screenwidth() - w) // 2
+        y = (self.root.winfo_screenheight() - h) // 2
+        self.root.geometry(f"+{x}+{y}")
+
+    def _poll_ui(self) -> None:
+        if self._stop_event.is_set():
+            return
+        try:
+            self._ip_var.set(f"Dış IP: {self.public_ip}")
+            self._wan_var.set(f"WAN Durumu: {self._translate_wan_status(self.wan_status)}")
+            if self.busy:
+                self._state_var.set("Durum: İşlem yapılıyor...")
+                self._reconnect_btn.state(["disabled"])
+            else:
+                self._state_var.set("Durum: Hazır")
+                self._reconnect_btn.state(["!disabled"])
+        except Exception:
+            pass
+        self.root.after(500, self._poll_ui)
+
+    def show_panel(self) -> None:
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(200, lambda: self.root.attributes("-topmost", False))
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def hide_panel(self) -> None:
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
 
     def _translate_wan_status(self, status: str) -> str:
         mapping = {
@@ -309,10 +422,10 @@ class TrayController:
         return tip[:120]
 
     def _refresh_ui(self, state: str | None = None) -> None:
-        if state and state in self._icons:
-            self.icon.icon = self._icons[state]
-        self.icon.title = self._build_tooltip()
         try:
+            if state and state in self._icons:
+                self.icon.icon = self._icons[state]
+            self.icon.title = self._build_tooltip()
             self.icon.update_menu()
         except Exception:
             pass
@@ -360,6 +473,8 @@ class TrayController:
             self._refresh_ui("busy")
             try:
                 fn()
+            except Exception:
+                log_error("Background operation failed")
             finally:
                 self.busy = False
                 self._op_lock.release()
@@ -512,28 +627,38 @@ class TrayController:
         set_startup_enabled(not current)
         self._refresh_ui()
 
-    def on_open_settings(self, icon=None, item=None) -> None:
-        with self._settings_lock:
-            if self._settings_open:
-                return
-            self._settings_open = True
-
-        def open_dialog():
+    def on_open_panel(self, icon=None, item=None) -> None:
+        if not self._stop_event.is_set():
             try:
-                self._show_settings_window()
-            finally:
-                with self._settings_lock:
-                    self._settings_open = False
+                self.root.after(0, self.show_panel)
+            except Exception:
+                pass
 
-        threading.Thread(target=open_dialog, daemon=True).start()
+    def on_open_settings(self, icon=None, item=None) -> None:
+        if not self._stop_event.is_set():
+            try:
+                self.root.after(0, self._open_settings_toplevel)
+            except Exception:
+                pass
 
-    def _show_settings_window(self) -> None:
-        root = tk.Tk()
-        root.title(f"{APP_NAME} - Ayarlar")
-        root.resizable(False, False)
-        root.attributes("-topmost", True)
+    def _open_settings_toplevel(self) -> None:
+        if self._settings_win is not None:
+            try:
+                if self._settings_win.winfo_exists():
+                    self._settings_win.deiconify()
+                    self._settings_win.lift()
+                    self._settings_win.focus_force()
+                    return
+            except Exception:
+                pass
 
-        frame = ttk.Frame(root, padding=16)
+        win = tk.Toplevel(self.root)
+        self._settings_win = win
+        win.title(f"{APP_NAME} - Ayarlar")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+
+        frame = ttk.Frame(win, padding=16)
         frame.grid(row=0, column=0, sticky="nsew")
 
         ip_var = tk.StringVar(value=str(self.config.get("ip", "192.168.1.1")))
@@ -565,13 +690,17 @@ class TrayController:
             row=row_idx + 1, column=0, columnspan=2, sticky="w", pady=(2, 10)
         )
 
+        def on_close():
+            self._settings_win = None
+            win.destroy()
+
         def on_save():
             try:
                 delay_val = float(delay_var.get().strip().replace(",", "."))
                 if delay_val < 0:
                     raise ValueError
             except ValueError:
-                messagebox.showerror("Geçersiz Değer", "Bekleme süresi 0 veya daha büyük bir sayı olmalıdır.", parent=root)
+                messagebox.showerror("Geçersiz Değer", "Bekleme süresi 0 veya daha büyük bir sayı olmalıdır.", parent=win)
                 return
 
             try:
@@ -579,7 +708,7 @@ class TrayController:
                 if not (1 <= port_val <= 65535):
                     raise ValueError
             except ValueError:
-                messagebox.showerror("Geçersiz Değer", "Port 1 ile 65535 arasında bir tam sayı olmalıdır.", parent=root)
+                messagebox.showerror("Geçersiz Değer", "Port 1 ile 65535 arasında bir tam sayı olmalıdır.", parent=win)
                 return
 
             new_cfg = {
@@ -600,143 +729,62 @@ class TrayController:
 
             self._refresh_ui()
             self._notify(APP_NAME, "Ayarlar kaydedildi.")
-            root.destroy()
+            on_close()
+
+        win.protocol("WM_DELETE_WINDOW", on_close)
 
         btn_frame = ttk.Frame(frame)
         btn_frame.grid(row=row_idx + 2, column=0, columnspan=2, sticky="e", pady=(4, 0))
-        ttk.Button(btn_frame, text="İptal", command=root.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btn_frame, text="İptal", command=on_close).pack(side="right", padx=(6, 0))
         ttk.Button(btn_frame, text="Kaydet", command=on_save).pack(side="right")
 
-        root.update_idletasks()
-        w = root.winfo_width()
-        h = root.winfo_height()
-        x = (root.winfo_screenwidth() - w) // 2
-        y = (root.winfo_screenheight() - h) // 2
-        root.geometry(f"+{x}+{y}")
-        root.mainloop()
-
-    def on_open_panel(self, icon=None, item=None) -> None:
-        with self._panel_lock:
-            if self._panel_open:
-                root = self._panel_root
-                if root is not None:
-                    try:
-                        root.after(0, lambda: (root.deiconify(), root.lift(), root.focus_force()))
-                    except Exception:
-                        pass
-                return
-            self._panel_open = True
-
-        def open_panel():
-            try:
-                self._show_control_window()
-            finally:
-                with self._panel_lock:
-                    self._panel_open = False
-                    self._panel_root = None
-
-        threading.Thread(target=open_panel, daemon=True).start()
-
-    def _show_control_window(self) -> None:
-        root = tk.Tk()
-        self._panel_root = root
-        root.title(APP_NAME)
-        root.resizable(False, False)
-
-        frame = ttk.Frame(root, padding=16)
-        frame.grid(row=0, column=0, sticky="nsew")
-
-        ip_var = tk.StringVar(value=f"Dış IP: {self.public_ip}")
-        wan_var = tk.StringVar(value=f"WAN Durumu: {self._translate_wan_status(self.wan_status)}")
-        state_var = tk.StringVar(value="Hazır")
-
-        ttk.Label(frame, text=APP_NAME, font=("Segoe UI", 12, "bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8)
-        )
-        ttk.Label(frame, textvariable=ip_var, font=("Segoe UI", 10)).grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=2
-        )
-        ttk.Label(frame, textvariable=wan_var, font=("Segoe UI", 10)).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=2
-        )
-        ttk.Label(frame, textvariable=state_var, foreground="#555555").grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(2, 12)
-        )
-
-        reconnect_btn = ttk.Button(
-            frame,
-            text="IP Değiştir (Yeniden Bağlan)",
-            command=self.on_reconnect,
-        )
-        reconnect_btn.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8), ipady=4)
-
-        row_btns1 = ttk.Frame(frame)
-        row_btns1.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        ttk.Button(row_btns1, text="IP Kopyala", command=self.on_copy_ip, width=16).pack(side="left", padx=(0, 6))
-        ttk.Button(row_btns1, text="Yenile", command=self.on_refresh, width=16).pack(side="left")
-
-        row_btns2 = ttk.Frame(frame)
-        row_btns2.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-        ttk.Button(row_btns2, text="İnterneti Aç", command=self.on_enable, width=16).pack(side="left", padx=(0, 6))
-        ttk.Button(row_btns2, text="İnterneti Kapat", command=self.on_disable, width=16).pack(side="left")
-
-        row_btns3 = ttk.Frame(frame)
-        row_btns3.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        ttk.Button(row_btns3, text="Ayarlar...", command=self.on_open_settings, width=16).pack(side="left", padx=(0, 6))
-        ttk.Button(row_btns3, text="Tepsiye Gizle", command=root.destroy, width=16).pack(side="left")
-
-        ttk.Label(
-            frame,
-            text="Pencereyi kapattığınızda uygulama sağ alt sistem tepsisinde çalışmaya devam eder.",
-            font=("Segoe UI", 8),
-            foreground="#666666",
-            wraplength=260,
-        ).grid(row=8, column=0, columnspan=2, sticky="w")
-
-        def refresh_labels():
-            if not root.winfo_exists():
-                return
-            ip_var.set(f"Dış IP: {self.public_ip}")
-            wan_var.set(f"WAN Durumu: {self._translate_wan_status(self.wan_status)}")
-            if self.busy:
-                state_var.set("Durum: İşlem yapılıyor...")
-                reconnect_btn.state(["disabled"])
-            else:
-                state_var.set("Durum: Hazır")
-                reconnect_btn.state(["!disabled"])
-            if not self._stop_event.is_set():
-                root.after(800, refresh_labels)
-            else:
-                root.destroy()
-
-        root.update_idletasks()
-        w = root.winfo_width()
-        h = root.winfo_height()
-        x = (root.winfo_screenwidth() - w) // 2
-        y = (root.winfo_screenheight() - h) // 2
-        root.geometry(f"+{x}+{y}")
-        root.after(200, refresh_labels)
-        root.mainloop()
+        win.update_idletasks()
+        w = win.winfo_width()
+        h = win.winfo_height()
+        x = (win.winfo_screenwidth() - w) // 2
+        y = (win.winfo_screenheight() - h) // 2
+        win.geometry(f"+{x}+{y}")
 
     def on_exit(self, icon=None, item=None) -> None:
         self._stop_event.set()
         self.stop_api_server(notify_user=False)
-        self.icon.stop()
+        try:
+            self.icon.stop()
+        except Exception:
+            pass
+        try:
+            self.root.after(0, self.root.quit)
+        except Exception:
+            pass
 
     def _startup_background_tasks(self, icon) -> None:
-        icon.visible = True
-        if self.config.get("auto_start_api"):
-            self.start_api_server(notify_user=False)
-        self._notify(APP_NAME, "ZTE WAN Control sağ alt sistem tepsisinde çalışıyor.")
-        if not self.start_minimized:
-            self.on_open_panel()
-        ip_addr = get_public_ip(quiet=True)
-        if ip_addr:
-            self.public_ip = ip_addr
-        self._refresh_ui("ready" if ip_addr else "error")
+        try:
+            icon.visible = True
+            if self.config.get("auto_start_api"):
+                self.start_api_server(notify_user=False)
+            self._notify(APP_NAME, "ZTE WAN Control sağ alt sistem tepsisinde çalışıyor.")
+            ip_addr = get_public_ip(quiet=True)
+            if ip_addr:
+                self.public_ip = ip_addr
+            self._refresh_ui("ready" if ip_addr else "error")
+        except Exception:
+            log_error("Startup background task failed")
 
     def run(self) -> None:
-        self.icon.run(setup=self._startup_background_tasks)
+        self.icon.run_detached(setup=self._startup_background_tasks)
+        try:
+            self.root.mainloop()
+        finally:
+            self._stop_event.set()
+            self.stop_api_server(notify_user=False)
+            try:
+                self.icon.stop()
+            except Exception:
+                pass
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
 
 
 def run_tray(start_minimized: bool = False) -> None:
@@ -763,9 +811,7 @@ def run_tray(start_minimized: bool = False) -> None:
 
         controller.run()
     except Exception:
-        log_path = get_config_path().parent / "error.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text(traceback.format_exc(), encoding="utf-8")
+        log_error("Fatal error in run_tray")
     finally:
         if show_event and sys.platform == "win32":
             try:

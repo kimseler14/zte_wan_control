@@ -36,7 +36,7 @@ jobs:
       if: runner.os == 'Windows'
       run: |
         python make_icon.py
-        pyinstaller --noconfirm --onefile --windowed --name ZTEWanControl-windows --icon assets/zte_wan.ico --manifest windows.manifest --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder zte_wan_control.py
+        pyinstaller --noconfirm --onefile --windowed --name ZTEWanControl-windows --icon assets/zte_wan.ico --manifest windows.manifest --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk zte_wan_control.py
         pyinstaller --noconfirm --onefile --name zte_wan_control-windows-cli --icon assets/zte_wan.ico --manifest windows.manifest zte_wan_control.py
 
     - name: Upload Artifact
