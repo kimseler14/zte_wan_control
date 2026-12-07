@@ -440,12 +440,13 @@ def main():
     parser.add_argument("--password", default="admin", help="Router admin password (default: admin)")
     parser.add_argument("--delay", type=float, default=5.0, help="Delay in seconds between disable and enable during reconnect (default: 5.0)")
     parser.add_argument("--port", type=int, default=8000, help="API server port (default: 8000)")
+    parser.add_argument("--minimized", action="store_true", help="Start system tray without opening the control window")
 
     args = parser.parse_args()
 
     if args.action is None or args.action == "tray":
         from tray_app import run_tray
-        run_tray()
+        run_tray(start_minimized=args.minimized)
         return
 
     try:

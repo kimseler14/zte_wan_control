@@ -61,7 +61,7 @@ if ($Install) {
 
     # Register Windows Startup (HKCU Run)
     $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-    Set-ItemProperty -Path $RunKey -Name "ZTEWanControl" -Value "`"$InstalledExe`""
+    Set-ItemProperty -Path $RunKey -Name "ZTEWanControl" -Value "`"$InstalledExe`" --minimized"
     Write-Host "[+] Registered startup entry in $RunKey"
 
     if ($StartAfterInstall) {

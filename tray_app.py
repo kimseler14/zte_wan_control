@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import threading
+import traceback
 from http.server import HTTPServer
 from pathlib import Path
 import tkinter as tk
@@ -29,7 +30,10 @@ APP_NAME = "ZTE WAN Control"
 RUN_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_REG_VALUE = "ZTEWanControl"
 MUTEX_NAME = "Local\\ZTEWanControlTrayMutex"
+SHOW_EVENT_NAME = "Local\\ZTEWanControlShowEvent"
 ERROR_ALREADY_EXISTS = 183
+EVENT_MODIFY_STATE = 0x0002
+WAIT_OBJECT_0 = 0x00000000
 
 DEFAULT_CONFIG = {
     "ip": "192.168.1.1",
@@ -85,6 +89,38 @@ def release_mutex(handle) -> None:
             pass
 
 
+def signal_existing_instance() -> None:
+    """Signal an already-running instance to show its control panel."""
+    if sys.platform != "win32":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        ev = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, SHOW_EVENT_NAME)
+        if ev:
+            kernel32.SetEvent(ev)
+            kernel32.CloseHandle(ev)
+    except Exception:
+        pass
+
+
+def create_show_event():
+    """Create a Win32 auto-reset event for waking the control panel."""
+    if sys.platform != "win32":
+        return None
+    try:
+        return ctypes.windll.kernel32.CreateEventW(None, False, False, SHOW_EVENT_NAME)
+    except Exception:
+        return None
+
+
+def ensure_stdio() -> None:
+    """Redirect None stdout/stderr in windowed PyInstaller builds."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 def get_config_path() -> Path:
     if sys.platform == "win32":
         base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
@@ -123,12 +159,12 @@ def save_config(cfg: dict) -> None:
 
 def get_startup_command() -> str:
     if getattr(sys, "frozen", False):
-        return f'"{sys.executable}"'
+        return f'"{sys.executable}" --minimized'
     python_exe = Path(sys.executable)
     pythonw = python_exe.with_name("pythonw.exe")
     runner = pythonw if pythonw.exists() else python_exe
     script = Path(__file__).resolve()
-    return f'"{runner}" "{script}"'
+    return f'"{runner}" "{script}" --minimized'
 
 
 def is_startup_enabled() -> bool:
@@ -230,7 +266,8 @@ def copy_to_clipboard(text: str) -> bool:
 
 
 class TrayController:
-    def __init__(self) -> None:
+    def __init__(self, start_minimized: bool = False) -> None:
+        self.start_minimized = start_minimized
         self.config = load_config()
         self.public_ip: str = "Bilinmiyor"
         self.wan_status: str = "Bilinmiyor"
@@ -238,6 +275,10 @@ class TrayController:
         self._op_lock = threading.Lock()
         self._settings_open = False
         self._settings_lock = threading.Lock()
+        self._panel_open = False
+        self._panel_lock = threading.Lock()
+        self._panel_root: tk.Tk | None = None
+        self._stop_event = threading.Event()
         self._api_server: HTTPServer | None = None
         self._api_thread: threading.Thread | None = None
         self._api_lock = threading.Lock()
@@ -287,6 +328,7 @@ class TrayController:
             Item(lambda item: f"IP: {self.public_ip}", None, enabled=False),
             Item(lambda item: f"WAN Durumu: {self._translate_wan_status(self.wan_status)}", None, enabled=False),
             pystray.Menu.SEPARATOR,
+            Item("Kontrol Panelini Aç", self.on_open_panel),
             Item("IP Değiştir (Yeniden Bağlan)", self.on_reconnect, default=True),
             Item("Güncel IP'yi Kopyala", self.on_copy_ip),
             Item("Durumu ve IP'yi Yenile", self.on_refresh),
@@ -573,7 +615,111 @@ class TrayController:
         root.geometry(f"+{x}+{y}")
         root.mainloop()
 
+    def on_open_panel(self, icon=None, item=None) -> None:
+        with self._panel_lock:
+            if self._panel_open:
+                root = self._panel_root
+                if root is not None:
+                    try:
+                        root.after(0, lambda: (root.deiconify(), root.lift(), root.focus_force()))
+                    except Exception:
+                        pass
+                return
+            self._panel_open = True
+
+        def open_panel():
+            try:
+                self._show_control_window()
+            finally:
+                with self._panel_lock:
+                    self._panel_open = False
+                    self._panel_root = None
+
+        threading.Thread(target=open_panel, daemon=True).start()
+
+    def _show_control_window(self) -> None:
+        root = tk.Tk()
+        self._panel_root = root
+        root.title(APP_NAME)
+        root.resizable(False, False)
+
+        frame = ttk.Frame(root, padding=16)
+        frame.grid(row=0, column=0, sticky="nsew")
+
+        ip_var = tk.StringVar(value=f"Dış IP: {self.public_ip}")
+        wan_var = tk.StringVar(value=f"WAN Durumu: {self._translate_wan_status(self.wan_status)}")
+        state_var = tk.StringVar(value="Hazır")
+
+        ttk.Label(frame, text=APP_NAME, font=("Segoe UI", 12, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+        ttk.Label(frame, textvariable=ip_var, font=("Segoe UI", 10)).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=2
+        )
+        ttk.Label(frame, textvariable=wan_var, font=("Segoe UI", 10)).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=2
+        )
+        ttk.Label(frame, textvariable=state_var, foreground="#555555").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(2, 12)
+        )
+
+        reconnect_btn = ttk.Button(
+            frame,
+            text="IP Değiştir (Yeniden Bağlan)",
+            command=self.on_reconnect,
+        )
+        reconnect_btn.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8), ipady=4)
+
+        row_btns1 = ttk.Frame(frame)
+        row_btns1.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Button(row_btns1, text="IP Kopyala", command=self.on_copy_ip, width=16).pack(side="left", padx=(0, 6))
+        ttk.Button(row_btns1, text="Yenile", command=self.on_refresh, width=16).pack(side="left")
+
+        row_btns2 = ttk.Frame(frame)
+        row_btns2.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        ttk.Button(row_btns2, text="İnterneti Aç", command=self.on_enable, width=16).pack(side="left", padx=(0, 6))
+        ttk.Button(row_btns2, text="İnterneti Kapat", command=self.on_disable, width=16).pack(side="left")
+
+        row_btns3 = ttk.Frame(frame)
+        row_btns3.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        ttk.Button(row_btns3, text="Ayarlar...", command=self.on_open_settings, width=16).pack(side="left", padx=(0, 6))
+        ttk.Button(row_btns3, text="Tepsiye Gizle", command=root.destroy, width=16).pack(side="left")
+
+        ttk.Label(
+            frame,
+            text="Pencereyi kapattığınızda uygulama sağ alt sistem tepsisinde çalışmaya devam eder.",
+            font=("Segoe UI", 8),
+            foreground="#666666",
+            wraplength=260,
+        ).grid(row=8, column=0, columnspan=2, sticky="w")
+
+        def refresh_labels():
+            if not root.winfo_exists():
+                return
+            ip_var.set(f"Dış IP: {self.public_ip}")
+            wan_var.set(f"WAN Durumu: {self._translate_wan_status(self.wan_status)}")
+            if self.busy:
+                state_var.set("Durum: İşlem yapılıyor...")
+                reconnect_btn.state(["disabled"])
+            else:
+                state_var.set("Durum: Hazır")
+                reconnect_btn.state(["!disabled"])
+            if not self._stop_event.is_set():
+                root.after(800, refresh_labels)
+            else:
+                root.destroy()
+
+        root.update_idletasks()
+        w = root.winfo_width()
+        h = root.winfo_height()
+        x = (root.winfo_screenwidth() - w) // 2
+        y = (root.winfo_screenheight() - h) // 2
+        root.geometry(f"+{x}+{y}")
+        root.after(200, refresh_labels)
+        root.mainloop()
+
     def on_exit(self, icon=None, item=None) -> None:
+        self._stop_event.set()
         self.stop_api_server(notify_user=False)
         self.icon.stop()
 
@@ -581,6 +727,9 @@ class TrayController:
         icon.visible = True
         if self.config.get("auto_start_api"):
             self.start_api_server(notify_user=False)
+        self._notify(APP_NAME, "ZTE WAN Control sağ alt sistem tepsisinde çalışıyor.")
+        if not self.start_minimized:
+            self.on_open_panel()
         ip_addr = get_public_ip(quiet=True)
         if ip_addr:
             self.public_ip = ip_addr
@@ -590,15 +739,39 @@ class TrayController:
         self.icon.run(setup=self._startup_background_tasks)
 
 
-def run_tray() -> None:
+def run_tray(start_minimized: bool = False) -> None:
+    ensure_stdio()
     enable_dpi_awareness()
     mutex = acquire_single_instance_mutex()
     if mutex is None:
+        signal_existing_instance()
         return
+
+    show_event = create_show_event()
     try:
-        controller = TrayController()
+        controller = TrayController(start_minimized=start_minimized)
+
+        if show_event:
+            def watch_show_event():
+                kernel32 = ctypes.windll.kernel32
+                while not controller._stop_event.is_set():
+                    res = kernel32.WaitForSingleObject(show_event, 1000)
+                    if res == WAIT_OBJECT_0:
+                        controller.on_open_panel()
+
+            threading.Thread(target=watch_show_event, daemon=True).start()
+
         controller.run()
+    except Exception:
+        log_path = get_config_path().parent / "error.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(traceback.format_exc(), encoding="utf-8")
     finally:
+        if show_event and sys.platform == "win32":
+            try:
+                ctypes.windll.kernel32.CloseHandle(show_event)
+            except Exception:
+                pass
         release_mutex(mutex)
 
 
