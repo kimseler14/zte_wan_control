@@ -7,6 +7,7 @@ import re
 import argparse
 import time
 import sys
+import threading
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives import serialization
 
@@ -149,8 +150,19 @@ def login(ip, username, password):
 
     return session, final_token
 
-def toggle_wan(ip, username, password, enable=True, quiet=False):
-    """Enables or disables the WAN connection."""
+def _classify_login_error(exc: Exception) -> str:
+    text = str(exc).lower()
+    if "login failed" in text or "invalid username or password" in text:
+        return "auth"
+    return "router_error"
+
+
+def _toggle_wan_result(ip, username, password, enable=True, quiet=False):
+    """Enable/disable WAN and return ``(ok, error_message, error_kind)``.
+
+    ``error_kind`` is one of ``"auth"``, ``"session_timeout"``, ``"network"``,
+    ``"router_error"`` or ``None``.
+    """
     action_str = "Enabling" if enable else "Disabling"
     enable_val = "1" if enable else "0"
     if not quiet:
@@ -185,15 +197,20 @@ def toggle_wan(ip, username, password, enable=True, quiet=False):
         }
 
         r = session.post(url, data=payload, headers=headers, timeout=REQUEST_TIMEOUT)
-    except (ZTERouterError, requests.RequestException) as e:
+    except ZTERouterError as e:
         if not quiet:
             print(f"[-] {e}", file=sys.stderr)
-        return False
+        return False, str(e), _classify_login_error(e)
+    except requests.RequestException as e:
+        if not quiet:
+            print(f"[-] {e}", file=sys.stderr)
+        return False, str(e), "network"
 
     if r.status_code != 200:
+        message = f"Request failed with status code {r.status_code}"
         if not quiet:
-            print(f"[-] Request failed with status code {r.status_code}", file=sys.stderr)
-        return False
+            print(f"[-] {message}", file=sys.stderr)
+        return False, message, "router_error"
 
     try:
         root = ET.fromstring(r.text)
@@ -203,19 +220,26 @@ def toggle_wan(ip, username, password, enable=True, quiet=False):
         if error_str == "SUCC" or not error_str:
             if not quiet:
                 print(f"[+] WAN connection successfully {'enabled' if enable else 'disabled'}.")
-            return True
+            return True, None, None
         elif error_str == "SessionTimeout":
             if not quiet:
                 print("[-] Request failed: SessionTimeout (Make sure you close all other active router admin browser tabs/scripts first).", file=sys.stderr)
-            return False
+            return False, "SessionTimeout", "session_timeout"
         else:
+            message = f"Request failed: {error_str} (param: {error_param})"
             if not quiet:
-                print(f"[-] Request failed: {error_str} (param: {error_param})", file=sys.stderr)
-            return False
+                print(f"[-] {message}", file=sys.stderr)
+            return False, message, "router_error"
     except Exception as e:
         if not quiet:
             print(f"[-] Failed to parse response XML: {e}", file=sys.stderr)
-        return False
+        return False, f"Failed to parse response XML: {e}", "router_error"
+
+
+def toggle_wan(ip, username, password, enable=True, quiet=False):
+    """Enables or disables the WAN connection."""
+    ok, _message, _kind = _toggle_wan_result(ip, username, password, enable=enable, quiet=quiet)
+    return ok
 
 def get_status(ip, username, password, quiet=False):
     """Fetches and returns the current WAN configuration and enable status."""
@@ -335,21 +359,33 @@ def reconnect_wan(ip, username, password, delay, quiet=False):
         else:
             print("[-] Could not retrieve current Public IP.")
 
-    success_disable = toggle_wan(ip, username, password, enable=False, quiet=quiet)
+    success_disable, disable_error, disable_kind = _toggle_wan_result(
+        ip, username, password, enable=False, quiet=quiet
+    )
     if not success_disable:
         if not quiet:
             print("[-] Reconnect aborted because disabling WAN failed.", file=sys.stderr)
-        return {"success": False, "error": "Failed to disable WAN"}
+        return {
+            "success": False,
+            "error": "Failed to disable WAN",
+            "error_kind": disable_kind or "router_error",
+        }
 
     if not quiet:
         print(f"[*] Waiting {delay} seconds for connection to tear down...")
     time.sleep(delay)
 
-    success_enable = toggle_wan(ip, username, password, enable=True, quiet=quiet)
+    success_enable, enable_error, enable_kind = _toggle_wan_result(
+        ip, username, password, enable=True, quiet=quiet
+    )
     if not success_enable:
         if not quiet:
             print("[-] Enabling WAN failed.", file=sys.stderr)
-        return {"success": False, "error": "Failed to enable WAN"}
+        return {
+            "success": False,
+            "error": "Failed to enable WAN",
+            "error_kind": enable_kind or "router_error",
+        }
 
     if not quiet:
         print("[*] Waiting 5 seconds for router to establish connection...")
@@ -373,7 +409,8 @@ def reconnect_wan(ip, username, password, delay, quiet=False):
         "old_ip": old_ip,
         "new_ip": new_ip,
         "ip_changed": (old_ip != new_ip) if (old_ip and new_ip) else None,
-        "internet_connected": connected
+        "internet_connected": connected,
+        "error_kind": None,
     }
 
 class ZTEAPIHandler(BaseHTTPRequestHandler):
@@ -397,6 +434,14 @@ class ZTEAPIHandler(BaseHTTPRequestHandler):
 
     def handle_request(self):
         parsed = urllib.parse.urlparse(self.path)
+        lock = getattr(self.server, "op_lock", None)
+        if lock is not None:
+            with lock:
+                self._dispatch_request(parsed)
+        else:
+            self._dispatch_request(parsed)
+
+    def _dispatch_request(self, parsed):
         if parsed.path == '/status':
             try:
                 status = get_status(self.server.zte_ip, self.server.zte_user, self.server.zte_password, quiet=True)
@@ -415,13 +460,14 @@ class ZTEAPIHandler(BaseHTTPRequestHandler):
         else:
             self._send_response(False, {"error": "Not found"}, 404)
 
-def run_api(ip, user, password, delay, port):
+def run_api(ip, user, password, delay, port, op_lock=None):
     server_address = ('', port)
     httpd = HTTPServer(server_address, ZTEAPIHandler)
     httpd.zte_ip = ip
     httpd.zte_user = user
     httpd.zte_password = password
     httpd.zte_delay = delay
+    httpd.op_lock = op_lock
     print(f"[*] Starting ZTE WAN Control API server on port {port}...")
     print(f"[*] API Endpoints: GET /status, POST /enable, POST /disable, POST /reconnect")
     try:
@@ -430,45 +476,196 @@ def run_api(ip, user, password, delay, port):
         print("\n[*] Stopping API server.")
         httpd.server_close()
 
-def main():
+LEGACY_IP = "192.168.1.1"
+LEGACY_USER = "admin"
+LEGACY_PASSWORD = "admin"
+LEGACY_DELAY = 5.0
+
+
+def build_arg_parser():
     parser = argparse.ArgumentParser(description="ZTE Router WAN Connection Controller & API")
     parser.add_argument("action", nargs="?", default=None,
-                        choices=["status", "enable", "disable", "reconnect", "api", "tray"],
-                        help="Action to perform: get status, enable WAN, disable WAN, reconnect WAN, start API server, or launch system tray (default)")
-    parser.add_argument("--ip", default="192.168.1.1", help="Router IP address (default: 192.168.1.1)")
-    parser.add_argument("--user", default="admin", help="Router admin username (default: admin)")
-    parser.add_argument("--password", default="admin", help="Router admin password (default: admin)")
-    parser.add_argument("--delay", type=float, default=5.0, help="Delay in seconds between disable and enable during reconnect (default: 5.0)")
+                        choices=["status", "enable", "disable", "reconnect", "api", "tray", "watch-opencode"],
+                        help="Action to perform: get status, enable WAN, disable WAN, reconnect WAN, start API server, launch system tray (default), or watch OpenCode limit errors")
+    parser.add_argument("--ip", default=None, help="Router IP address (default: 192.168.1.1; watch-opencode falls back to config.json)")
+    parser.add_argument("--user", default=None, help="Router admin username (default: admin; watch-opencode falls back to config.json)")
+    parser.add_argument("--password", default=None, help="Router admin password (default: admin; watch-opencode falls back to config.json)")
+    parser.add_argument("--delay", type=float, default=None, help="Delay in seconds between disable and enable during reconnect (default: 5.0; watch-opencode falls back to config.json)")
     parser.add_argument("--port", type=int, default=8000, help="API server port (default: 8000)")
     parser.add_argument("--minimized", action="store_true", help="Start system tray without opening the control window")
+    parser.add_argument("--db-path", default=None, help="OpenCode SQLite database path (watch-opencode; default from config.json or standard data dir)")
+    parser.add_argument("--log-path", default=None, help="OpenCode log file path (watch-opencode; default from config.json or standard data dir)")
+    parser.add_argument("--poll-interval", type=float, default=None, help="Watcher poll interval in seconds (watch-opencode)")
+    parser.add_argument("--cooldown", type=float, default=None, help="Cooldown in seconds after a renewal cycle (watch-opencode)")
+    parser.add_argument("--max-retries", type=int, default=None, help="Maximum automatic retries per limit event (watch-opencode)")
+    parser.add_argument("--retry-delay", type=float, default=None, help="Delay in seconds before a retry attempt (watch-opencode)")
+    parser.add_argument("--once", action="store_true", help="Run a single watch-opencode poll and exit")
+    return parser
 
-    args = parser.parse_args()
+
+def parse_cli_args(argv=None):
+    return build_arg_parser().parse_args(argv)
+
+
+def legacy_connection_options(args):
+    """Resolve router connection options for non-watcher actions (legacy defaults)."""
+    return {
+        "ip": args.ip if args.ip is not None else LEGACY_IP,
+        "user": args.user if args.user is not None else LEGACY_USER,
+        "password": args.password if args.password is not None else LEGACY_PASSWORD,
+        "delay": args.delay if args.delay is not None else LEGACY_DELAY,
+    }
+
+
+def resolve_watch_options(args):
+    """Resolve watch-opencode options: explicit flags override config.json per key."""
+    from config_store import DEFAULT_CONFIG, load_config
+
+    cfg = load_config()
+    effective = dict(cfg)
+
+    def pick(flag_value, key):
+        if flag_value is not None:
+            return flag_value
+        return cfg.get(key, DEFAULT_CONFIG.get(key))
+
+    effective["ip"] = pick(args.ip, "ip")
+    effective["user"] = pick(args.user, "user")
+    effective["password"] = pick(args.password, "password")
+    effective["delay"] = pick(args.delay, "delay")
+    effective["opencode_db_path"] = pick(args.db_path, "opencode_db_path")
+    effective["opencode_log_path"] = pick(args.log_path, "opencode_log_path")
+    effective["opencode_poll_interval"] = pick(args.poll_interval, "opencode_poll_interval")
+    effective["opencode_cooldown"] = pick(args.cooldown, "opencode_cooldown")
+    effective["opencode_max_retries"] = pick(args.max_retries, "opencode_max_retries")
+    effective["opencode_retry_delay"] = pick(args.retry_delay, "opencode_retry_delay")
+    return effective
+
+
+def run_watch_opencode(args) -> int:
+    """Run the headless OpenCode limit watcher (GUI-free)."""
+    from config_store import watcher_config_from_config
+    from opencode_watcher import (
+        OpenCodeLimitWatcher,
+        acquire_watcher_mutex,
+        release_watcher_mutex,
+        sanitize_log_text,
+    )
+
+    options = resolve_watch_options(args)
+    password = str(options.get("password", "") or "")
+    secrets = (password,) if password else ()
+    wcfg = watcher_config_from_config(options)
+    mutex_held = False
+    watcher = None
+    try:
+        mutex_held = acquire_watcher_mutex()
+        if not mutex_held:
+            print(
+                sanitize_log_text("[-] Another OpenCode watcher is already running.", secrets),
+                file=sys.stderr,
+            )
+            return 1
+
+        def reconnect_fn():
+            return reconnect_wan(
+                options["ip"],
+                options["user"],
+                options["password"],
+                float(options["delay"]),
+                quiet=True,
+            )
+
+        def on_event(result):
+            outcome = result.get("outcome")
+            status = result.get("status")
+            if outcome:
+                line = (
+                    f"[{status}] outcome={outcome} old_ip={result.get('old_ip')} "
+                    f"new_ip={result.get('new_ip')} attempts={result.get('attempts')}"
+                )
+                print(sanitize_log_text(line, secrets), flush=True)
+            elif status == "suppressed_cooldown":
+                print("suppressed_cooldown", flush=True)
+
+        def log_line(message):
+            print(sanitize_log_text(message, secrets), flush=True)
+
+        watcher = OpenCodeLimitWatcher(
+            wcfg,
+            reconnect_fn,
+            threading.Lock(),
+            on_event=on_event,
+            logger_fn=log_line,
+            secrets=secrets,
+        )
+        if getattr(args, "once", False):
+            result = watcher.poll_once()
+            if result is None:
+                print('{"status": "no_events"}', flush=True)
+            else:
+                print(sanitize_log_text(json.dumps(result, ensure_ascii=False), secrets), flush=True)
+            return 0
+        watcher.start()
+        try:
+            while watcher.is_running():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            return 0
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        print(sanitize_log_text(f"[-] {exc}", secrets), file=sys.stderr)
+        return 1
+    finally:
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:
+                pass
+        if mutex_held:
+            release_watcher_mutex()
+
+
+def main():
+    args = parse_cli_args()
+
+    if args.action == "watch-opencode":
+        rc = run_watch_opencode(args)
+        if rc:
+            sys.exit(rc)
+        return
 
     if args.action is None or args.action == "tray":
         from tray_app import run_tray
         run_tray(start_minimized=args.minimized)
         return
 
+    conn = legacy_connection_options(args)
     try:
         if args.action == "status":
-            status = get_status(args.ip, args.user, args.password)
+            status = get_status(conn["ip"], conn["user"], conn["password"])
             if status == "Error":
                 sys.exit(1)
         elif args.action == "enable":
-            if not toggle_wan(args.ip, args.user, args.password, enable=True):
+            if not toggle_wan(conn["ip"], conn["user"], conn["password"], enable=True):
                 sys.exit(1)
         elif args.action == "disable":
-            if not toggle_wan(args.ip, args.user, args.password, enable=False):
+            if not toggle_wan(conn["ip"], conn["user"], conn["password"], enable=False):
                 sys.exit(1)
         elif args.action == "reconnect":
-            res = reconnect_wan(args.ip, args.user, args.password, args.delay, quiet=False)
+            res = reconnect_wan(conn["ip"], conn["user"], conn["password"], conn["delay"], quiet=False)
             if not res.get("success"):
                 sys.exit(1)
         elif args.action == "api":
-            run_api(args.ip, args.user, args.password, args.delay, args.port)
+            run_api(conn["ip"], conn["user"], conn["password"], conn["delay"], args.port)
     except ZTERouterError as e:
         print(f"[-] {e}", file=sys.stderr)
         sys.exit(1)
+
+if __name__ == "__main__":
+    main()
 
 if __name__ == "__main__":
     main()
