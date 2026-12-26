@@ -240,6 +240,7 @@ def parse_settings_fields(
     max_retries_text: str,
     poll_text: str,
     retry_delay_text: str,
+    interval_minutes_text: str = "60",
 ) -> dict:
     """Validate numeric Settings entries; return parsed values or raise ValueError(message)."""
     try:
@@ -290,6 +291,13 @@ def parse_settings_fields(
     except (TypeError, ValueError):
         raise ValueError("Yeniden deneme gecikmesi 0 veya daha büyük bir sayı olmalıdır.")
 
+    try:
+        interval_val = float(str(interval_minutes_text).strip().replace(",", "."))
+        if not math.isfinite(interval_val) or interval_val < 1.0:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("IP yenileme aralığı en az 1 dakika olmalıdır.")
+
     return {
         "delay": delay_val,
         "port": port_val,
@@ -297,6 +305,7 @@ def parse_settings_fields(
         "max_retries": max_retries_val,
         "poll_interval": poll_val,
         "retry_delay": retry_delay_val,
+        "interval_minutes": interval_val,
     }
 
 
@@ -744,6 +753,16 @@ class TrayController:
         watch_enabled_var = tk.BooleanVar(
             value=bool(self.config.get("opencode_watch_enabled", True))
         )
+        interval_enabled_var = tk.BooleanVar(
+            value=bool(self.config.get("interval_renew_enabled", True))
+        )
+        interval_minutes_var = tk.StringVar(
+            value=str(
+                self.config.get(
+                    "interval_renew_minutes", DEFAULT_CONFIG["interval_renew_minutes"]
+                )
+            )
+        )
         api_auto_var = tk.BooleanVar(value=bool(self.config.get("auto_start_api", False)))
         startup_var = tk.BooleanVar(value=is_startup_enabled())
 
@@ -759,6 +778,7 @@ class TrayController:
             ("OpenCode Maks. Deneme:", max_retries_var, False),
             ("OpenCode Yoklama Aralığı (sn):", poll_var, False),
             ("OpenCode Yeniden Deneme Gecikmesi (sn):", retry_delay_var, False),
+            ("Otomatik IP Yenileme Aralığı (dk):", interval_minutes_var, False),
         ]
 
         for idx, (label_text, var, is_secret) in enumerate(fields):
@@ -773,8 +793,13 @@ class TrayController:
         ttk.Checkbutton(frame, text="OpenCode Limit İzleyiciyi Başlat", variable=watch_enabled_var).grid(
             row=row_idx + 1, column=0, columnspan=2, sticky="w", pady=(2, 2)
         )
+        ttk.Checkbutton(
+            frame,
+            text="Saatlik Otomatik IP Yenilemeyi Etkinleştir",
+            variable=interval_enabled_var,
+        ).grid(row=row_idx + 2, column=0, columnspan=2, sticky="w", pady=(2, 2))
         ttk.Checkbutton(frame, text="Windows Başlangıcında Otomatik Çalıştır", variable=startup_var).grid(
-            row=row_idx + 2, column=0, columnspan=2, sticky="w", pady=(2, 10)
+            row=row_idx + 3, column=0, columnspan=2, sticky="w", pady=(2, 10)
         )
 
         def on_close():
@@ -790,6 +815,7 @@ class TrayController:
                     max_retries_var.get(),
                     poll_var.get(),
                     retry_delay_var.get(),
+                    interval_minutes_var.get(),
                 )
             except ValueError as exc:
                 messagebox.showerror("Geçersiz Değer", str(exc), parent=win)
@@ -809,6 +835,8 @@ class TrayController:
                 "opencode_cooldown": vals["cooldown"],
                 "opencode_max_retries": vals["max_retries"],
                 "opencode_retry_delay": vals["retry_delay"],
+                "interval_renew_enabled": bool(interval_enabled_var.get()),
+                "interval_renew_minutes": vals["interval_minutes"],
             }
             try:
                 self.apply_settings(new_cfg)
@@ -832,7 +860,7 @@ class TrayController:
         win.protocol("WM_DELETE_WINDOW", on_close)
 
         btn_frame = ttk.Frame(frame)
-        btn_frame.grid(row=row_idx + 3, column=0, columnspan=2, sticky="e", pady=(4, 0))
+        btn_frame.grid(row=row_idx + 4, column=0, columnspan=2, sticky="e", pady=(4, 0))
         ttk.Button(btn_frame, text="İptal", command=on_close).pack(side="right", padx=(6, 0))
         ttk.Button(btn_frame, text="Kaydet", command=on_save).pack(side="right")
 
@@ -1010,12 +1038,15 @@ class TrayController:
         error_text = result.get("error") or result.get("error_kind") or "bilinmeyen hata"
         error_text = sanitize_log_text(str(error_text), secrets)
         attempts = result.get("attempts") or 0
+        event = result.get("event")
+        scheduled = isinstance(event, dict) and event.get("source") == "schedule"
+        trigger_label = "Zamanlanmış yenileme" if scheduled else "OpenCode limiti"
         if outcome == "renewed_changed":
-            title, message = "IP Değiştirildi", f"OpenCode limiti tetikledi: {old_ip} -> {new_ip}"
+            title, message = "IP Değiştirildi", f"{trigger_label} tetikledi: {old_ip} -> {new_ip}"
         elif outcome == "renewed_unchanged":
             title, message = (
                 "IP Değişmedi",
-                f"OpenCode limiti tetikledi ancak IP aynı kaldı: {new_ip}",
+                f"{trigger_label} tetikledi ancak IP aynı kaldı: {new_ip}",
             )
         elif outcome == "renewed_ip_unverified":
             title, message = (
@@ -1030,7 +1061,7 @@ class TrayController:
         elif outcome == "failed":
             title, message = (
                 "IP Değiştirme Başarısız",
-                f"OpenCode limiti sonrası WAN yenilenemedi ({attempts} deneme): {error_text}",
+                f"{trigger_label} sonrası WAN yenilenemedi ({attempts} deneme): {error_text}",
             )
         else:
             title, message = "OpenCode Limit İzleyici", f"Sonuç: {outcome}"

@@ -36,6 +36,8 @@ DEFAULT_CONFIG = {
     "opencode_cooldown": 60.0,
     "opencode_max_retries": 1,
     "opencode_retry_delay": 5.0,
+    "interval_renew_enabled": True,
+    "interval_renew_minutes": 60.0,
 }
 
 _BOOL_TRUE = {"1", "true", "yes", "y", "on"}
@@ -149,7 +151,7 @@ def normalize_config_value(key: str, value, default):
         return _parse_float(value, default, minimum=0.0)
     if key == "port":
         return _parse_port(value, default)
-    if key == "auto_start_api" or key == "opencode_watch_enabled":
+    if key == "auto_start_api" or key == "opencode_watch_enabled" or key == "interval_renew_enabled":
         return _parse_bool(value, default)
     if key in ("opencode_db_path", "opencode_log_path"):
         if value is None:
@@ -165,6 +167,8 @@ def normalize_config_value(key: str, value, default):
         return _parse_int(value, default, minimum=0)
     if key == "opencode_retry_delay":
         return _parse_float(value, default, minimum=0.0)
+    if key == "interval_renew_minutes":
+        return _parse_float(value, default, minimum=1.0)
     return value if value is not None else default
 
 
@@ -240,4 +244,6 @@ def watcher_config_from_config(cfg: dict) -> WatcherConfig:
         cooldown_seconds=max(0.0, float(cfg.get("opencode_cooldown", 60.0))),
         max_retries=max(0, int(cfg.get("opencode_max_retries", 1))),
         retry_delay_seconds=max(0.0, float(cfg.get("opencode_retry_delay", 5.0))),
+        interval_renew_enabled=bool(cfg.get("interval_renew_enabled", True)),
+        interval_renew_minutes=max(1.0, float(cfg.get("interval_renew_minutes", 60.0))),
     )

@@ -556,6 +556,8 @@ class WatcherConfig:
     cooldown_seconds: float = 60.0
     max_retries: int = 1
     retry_delay_seconds: float = 5.0
+    interval_renew_enabled: bool = True
+    interval_renew_minutes: float = 60.0
 
 
 class OpenCodeLimitWatcher:
@@ -596,6 +598,8 @@ class OpenCodeLimitWatcher:
         self.last_result: dict | None = None
         self.last_renew_finished: float | None = None
         self.events_handled: int = 0
+        # The scheduled renewal clock starts when the watcher is constructed.
+        self._schedule_anchor: float = self._clock()
 
         # Seed both readers at construction so history never triggers.
         self._db_reader.seed()
@@ -693,10 +697,11 @@ class OpenCodeLimitWatcher:
             self._set_state("fallback_log")
             events = self._log_reader.poll()
 
-        if not events:
+        now = self._clock()
+        scheduled = self._schedule_due(now)
+        if not events and not scheduled:
             return None
 
-        now = self._clock()
         fresh: list[LimitEvent] = []
         self._prune_dedup(now)
         for ev in events:
@@ -705,17 +710,19 @@ class OpenCodeLimitWatcher:
             if seen is not None and (now - seen) < self._dedup_window:
                 continue
             fresh.append(ev)
-        if not fresh:
+        if not fresh and not scheduled:
             self._advance_watermarks()
             return None
 
-        trigger = fresh[0]
+        trigger = fresh[0] if fresh else self._schedule_event(now)
         self.last_event = self._event_payload(trigger)
 
         last_finished = self.last_renew_finished
         if last_finished is not None and (now - last_finished) < float(self.config.cooldown_seconds):
             for ev in fresh:
                 self._dedup[self._event_key(ev)] = now
+            if scheduled:
+                self._schedule_anchor = now
             self._advance_watermarks()
             result = self._build_result("suppressed_cooldown", None, 0, trigger, None, now)
             self._set_state("watching")
@@ -734,6 +741,8 @@ class OpenCodeLimitWatcher:
 
         if not acquired:
             # Leave watermarks where the poll left them; keep last_renew_finished.
+            if scheduled:
+                self._schedule_anchor = now
             self._set_state("watching")
             result = self._build_result("skipped_busy", None, 0, trigger, None, now)
             self._log_event(result)
@@ -754,6 +763,7 @@ class OpenCodeLimitWatcher:
 
         finished = self._clock()
         self.last_renew_finished = finished
+        self._schedule_anchor = finished
         for ev in fresh:
             self._dedup[self._event_key(ev)] = finished
         self.events_handled += 1
@@ -839,6 +849,38 @@ class OpenCodeLimitWatcher:
         if kind in ("auth", "router_error"):
             return False
         return kind in ("session_timeout", "network", "unknown", None)
+
+    # -- scheduled renewal -------------------------------------------------
+
+    def _interval_seconds(self) -> float:
+        try:
+            minutes = float(self.config.interval_renew_minutes)
+        except (TypeError, ValueError):
+            return 0.0
+        if not (minutes > 0) or minutes != minutes or minutes == float("inf"):
+            return 0.0
+        return minutes * 60.0
+
+    def _schedule_due(self, now: float) -> bool:
+        if not self.config.interval_renew_enabled:
+            return False
+        interval = self._interval_seconds()
+        if interval <= 0:
+            return False
+        return (now - self._schedule_anchor) >= interval
+
+    def _schedule_event(self, now: float) -> LimitEvent:
+        interval = self._interval_seconds()
+        slot = int(now // interval) if interval > 0 else int(now)
+        return LimitEvent(
+            source="schedule",
+            event_id=f"schedule:{slot}",
+            session_id=None,
+            error_type="schedule.interval",
+            status_code=None,
+            message=f"Scheduled WAN renewal every {self.config.interval_renew_minutes:g} minutes",
+            timestamp_ms=None,
+        )
 
     # -- helpers -----------------------------------------------------------
 

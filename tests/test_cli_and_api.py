@@ -75,6 +75,8 @@ class TestConfigStore(ConfigTestCase):
         self.assertEqual(cfg["opencode_cooldown"], 60.0)
         self.assertEqual(cfg["opencode_max_retries"], 1)
         self.assertEqual(cfg["opencode_retry_delay"], 5.0)
+        self.assertTrue(cfg["interval_renew_enabled"])
+        self.assertEqual(cfg["interval_renew_minutes"], 60.0)
 
     def test_corrupt_new_keys_never_clobber_credentials(self):
         write_config(self.cfg_path, {
@@ -88,6 +90,8 @@ class TestConfigStore(ConfigTestCase):
             "opencode_cooldown": "abc",
             "opencode_max_retries": {"bad": 1},
             "opencode_retry_delay": "nan",
+            "interval_renew_enabled": "maybe",
+            "interval_renew_minutes": "abc",
         })
         cfg = cs.load_config()
         self.assertEqual(cfg["ip"], "192.168.100.1")
@@ -100,6 +104,8 @@ class TestConfigStore(ConfigTestCase):
         self.assertEqual(cfg["opencode_cooldown"], 60.0)
         self.assertEqual(cfg["opencode_max_retries"], 1)
         self.assertEqual(cfg["opencode_retry_delay"], 5.0)
+        self.assertTrue(cfg["interval_renew_enabled"])
+        self.assertEqual(cfg["interval_renew_minutes"], 60.0)
 
     def test_clamping_limits(self):
         write_config(self.cfg_path, {
@@ -112,6 +118,7 @@ class TestConfigStore(ConfigTestCase):
             "opencode_cooldown": -5,
             "opencode_max_retries": -3,
             "opencode_retry_delay": -1,
+            "interval_renew_minutes": 0.1,
         })
         cfg = cs.load_config()
         self.assertEqual(cfg["delay"], 0.0)
@@ -120,6 +127,7 @@ class TestConfigStore(ConfigTestCase):
         self.assertEqual(cfg["opencode_cooldown"], 0.0)
         self.assertEqual(cfg["opencode_max_retries"], 0)
         self.assertEqual(cfg["opencode_retry_delay"], 0.0)
+        self.assertEqual(cfg["interval_renew_minutes"], 1.0)
         self.assertEqual(cfg["ip"], "192.168.100.1")
         self.assertEqual(cfg["password"], SENTINEL)
 
@@ -182,6 +190,8 @@ class TestConfigStore(ConfigTestCase):
             "opencode_cooldown": 30,
             "opencode_max_retries": 3,
             "opencode_retry_delay": 2.5,
+            "interval_renew_enabled": True,
+            "interval_renew_minutes": 45.0,
         })
         wcfg = cs.watcher_config_from_config(cfg)
         self.assertEqual(wcfg.db_path, ow.default_opencode_db_path())
@@ -191,6 +201,8 @@ class TestConfigStore(ConfigTestCase):
         self.assertEqual(wcfg.cooldown_seconds, 30.0)
         self.assertEqual(wcfg.max_retries, 3)
         self.assertEqual(wcfg.retry_delay_seconds, 2.5)
+        self.assertTrue(wcfg.interval_renew_enabled)
+        self.assertEqual(wcfg.interval_renew_minutes, 45.0)
 
         cfg["opencode_db_path"] = str(self.tmp / "custom.db")
         cfg["opencode_log_path"] = str(self.tmp / "custom.log")
@@ -481,6 +493,7 @@ class TestCliOptions(ConfigTestCase):
             "opencode_cooldown": 75.0,
             "opencode_max_retries": 3,
             "opencode_retry_delay": 8.0,
+            "interval_renew_minutes": 90.0,
         })
         cs.save_config(cfg)
         args = zwc.parse_cli_args(["watch-opencode", "--once"])
@@ -495,6 +508,8 @@ class TestCliOptions(ConfigTestCase):
         self.assertEqual(opts["opencode_cooldown"], 75.0)
         self.assertEqual(opts["opencode_max_retries"], 3)
         self.assertEqual(opts["opencode_retry_delay"], 8.0)
+        self.assertEqual(opts["interval_renew_minutes"], 90.0)
+        self.assertTrue(opts["interval_renew_enabled"])
 
     def test_explicit_flags_override_config(self):
         cfg = dict(cs.DEFAULT_CONFIG)
@@ -516,6 +531,7 @@ class TestCliOptions(ConfigTestCase):
             "--cooldown", "12",
             "--max-retries", "0",
             "--retry-delay", "2",
+            "--interval-minutes", "15",
         ])
         opts = zwc.resolve_watch_options(args)
         self.assertEqual(opts["ip"], "10.9.9.9")
@@ -526,6 +542,11 @@ class TestCliOptions(ConfigTestCase):
         self.assertEqual(opts["opencode_cooldown"], 12.0)
         self.assertEqual(opts["opencode_max_retries"], 0)
         self.assertEqual(opts["opencode_retry_delay"], 2.0)
+        self.assertEqual(opts["interval_renew_minutes"], 15.0)
+        self.assertTrue(opts["interval_renew_enabled"])
+
+        args_no_interval = zwc.parse_cli_args(["watch-opencode", "--once", "--no-interval"])
+        self.assertFalse(zwc.resolve_watch_options(args_no_interval)["interval_renew_enabled"])
 
     def test_legacy_defaults_preserved_for_non_watcher_actions(self):
         args = zwc.parse_cli_args(["status"])

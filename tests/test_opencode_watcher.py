@@ -847,6 +847,124 @@ class TestWatcherCycle(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Scheduled (interval) renewal alongside OpenCode limit events
+# ---------------------------------------------------------------------------
+
+class TestScheduledRenewal(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.db = self.tmp / "opencode.db"
+        make_db(self.db)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_no_limit_events_schedule_fires_after_interval(self):
+        clock = FakeClock(1000.0)
+        reconnect = FakeReconnect()
+        watcher, logs = make_watcher(
+            self.tmp,
+            clock=clock,
+            reconnect=reconnect,
+            interval_renew_enabled=True,
+            interval_renew_minutes=1.0,
+        )
+        self.assertIsNone(watcher.poll_once())
+        self.assertEqual(reconnect.calls, 0)
+        clock.advance(59.0)
+        self.assertIsNone(watcher.poll_once())
+        self.assertEqual(reconnect.calls, 0)
+        clock.advance(1.0)
+        res = watcher.poll_once()
+        self.assertIsNotNone(res)
+        self.assertEqual(res["status"], "processed")
+        self.assertEqual(res["outcome"], "renewed_changed")
+        self.assertEqual(res["event"]["source"], "schedule")
+        self.assertEqual(res["event"]["error_type"], "schedule.interval")
+        self.assertEqual(reconnect.calls, 1)
+        self.assertTrue(any("source=schedule" in line for line in logs))
+        # The timer restarts after the renewal.
+        self.assertIsNone(watcher.poll_once())
+        clock.advance(59.0)
+        self.assertIsNone(watcher.poll_once())
+        clock.advance(1.0)
+        res2 = watcher.poll_once()
+        self.assertEqual(res2["event"]["source"], "schedule")
+        self.assertEqual(reconnect.calls, 2)
+
+    def test_schedule_disabled_never_fires(self):
+        clock = FakeClock(1000.0)
+        reconnect = FakeReconnect()
+        watcher, _ = make_watcher(
+            self.tmp,
+            clock=clock,
+            reconnect=reconnect,
+            interval_renew_enabled=False,
+            interval_renew_minutes=1.0,
+        )
+        clock.advance(86400.0)
+        self.assertIsNone(watcher.poll_once())
+        self.assertEqual(reconnect.calls, 0)
+
+    def test_limit_event_still_triggers_and_resets_schedule_anchor(self):
+        clock = FakeClock(1000.0)
+        reconnect = FakeReconnect()
+        watcher, _ = make_watcher(
+            self.tmp,
+            clock=clock,
+            reconnect=reconnect,
+            interval_renew_enabled=True,
+            interval_renew_minutes=1.0,
+        )
+        clock.advance(30.0)
+        insert_message(self.db, session_id="ses_limit")
+        res = watcher.poll_once()
+        self.assertEqual(res["status"], "processed")
+        self.assertEqual(res["event"]["source"], "db")
+        self.assertEqual(reconnect.calls, 1)
+        # Only 30s after the limit renewal, even though 60s passed since construction.
+        clock.advance(30.0)
+        self.assertIsNone(watcher.poll_once())
+        self.assertEqual(reconnect.calls, 1)
+        clock.advance(30.0)
+        res2 = watcher.poll_once()
+        self.assertEqual(res2["status"], "processed")
+        self.assertEqual(res2["event"]["source"], "schedule")
+        self.assertEqual(reconnect.calls, 2)
+
+    def test_scheduled_renewal_skipped_busy_waits_next_interval(self):
+        clock = FakeClock(1000.0)
+        reconnect = FakeReconnect()
+        op_lock = threading.Lock()
+        watcher, logs = make_watcher(
+            self.tmp,
+            clock=clock,
+            reconnect=reconnect,
+            op_lock=op_lock,
+            interval_renew_enabled=True,
+            interval_renew_minutes=1.0,
+        )
+        op_lock.acquire()
+        try:
+            clock.advance(60.0)
+            res = watcher.poll_once()
+            self.assertEqual(res["status"], "skipped_busy")
+            self.assertEqual(res["event"]["source"], "schedule")
+            self.assertEqual(reconnect.calls, 0)
+            self.assertTrue(any("skipped_busy" in line for line in logs))
+        finally:
+            op_lock.release()
+        # The busy slot counts as handled; do not renew immediately after release.
+        self.assertIsNone(watcher.poll_once())
+        self.assertEqual(reconnect.calls, 0)
+        clock.advance(60.0)
+        res2 = watcher.poll_once()
+        self.assertEqual(res2["status"], "processed")
+        self.assertEqual(reconnect.calls, 1)
+
+
+# ---------------------------------------------------------------------------
 # VP3: cross-process watcher mutex
 # ---------------------------------------------------------------------------
 

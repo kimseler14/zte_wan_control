@@ -508,7 +508,11 @@ class TestSettingsValidation(TrayTestCase):
             "max_retries": 0,
             "poll_interval": 0.5,
             "retry_delay": 0.0,
+            "interval_minutes": 60.0,
         })
+
+        vals3 = tray_app.parse_settings_fields("0", "1", "0", "0", "0.5", "0", "30,5")
+        self.assertEqual(vals3["interval_minutes"], 30.5)
 
     def test_parse_settings_fields_rejects_invalid_values(self):
         valid = ["3", "8123", "60", "1", "1.5", "5"]
@@ -536,6 +540,12 @@ class TestSettingsValidation(TrayTestCase):
                 with self.assertRaises(ValueError) as ctx:
                     tray_app.parse_settings_fields(*args)
                 self.assertIn(expected, str(ctx.exception))
+
+        for bad in ("0", "-5", "0.9", "abc", "nan", "inf"):
+            with self.subTest(interval=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    tray_app.parse_settings_fields("3", "8123", "60", "1", "1.5", "5", bad)
+                self.assertIn("IP yenileme aralığı", str(ctx.exception))
 
 
 class TestSettingsDialog(TrayTestCase):
@@ -589,18 +599,23 @@ class TestSettingsDialog(TrayTestCase):
                 retries_var = settings_var(win, "OpenCode Maks. Deneme:")
                 poll_var = settings_var(win, "OpenCode Yoklama Aralığı (sn):")
                 retry_delay_var = settings_var(win, "OpenCode Yeniden Deneme Gecikmesi (sn):")
+                interval_var = settings_var(win, "Otomatik IP Yenileme Aralığı (dk):")
                 self.assertEqual(cooldown_var.get(), "60.0")
                 self.assertEqual(retries_var.get(), "1")
                 self.assertEqual(poll_var.get(), "0.5")
                 self.assertEqual(retry_delay_var.get(), "5.0")
+                self.assertEqual(interval_var.get(), "60.0")
 
                 watch_checkbox = settings_checkbox(win, "OpenCode Limit İzleyiciyi Başlat")
                 self.assertTrue(watch_checkbox.kwargs["variable"].get())
+                interval_checkbox = settings_checkbox(win, "Saatlik Otomatik IP Yenilemeyi Etkinleştir")
+                self.assertTrue(interval_checkbox.kwargs["variable"].get())
 
                 cooldown_var.set("45,5")
                 retries_var.set("2")
                 poll_var.set("1,0")
                 retry_delay_var.set("2,5")
+                interval_var.set("30,5")
                 settings_button(win, "Kaydet").kwargs["command"]()
                 self.assertFalse(showerror.called)
 
@@ -609,6 +624,8 @@ class TestSettingsDialog(TrayTestCase):
                 self.assertEqual(saved["opencode_max_retries"], 2)
                 self.assertEqual(saved["opencode_poll_interval"], 1.0)
                 self.assertEqual(saved["opencode_retry_delay"], 2.5)
+                self.assertEqual(saved["interval_renew_minutes"], 30.5)
+                self.assertTrue(saved["interval_renew_enabled"])
                 self.assertEqual(saved["ip"], "192.168.100.1")
                 self.assertEqual(saved["user"], "owner")
                 self.assertEqual(saved["password"], SENTINEL)
@@ -843,6 +860,21 @@ class TestNotificationsAndRedaction(TrayTestCase):
         self.assertIn("***", text)
         self.assertIn("RuntimeError", text)
         self.assertTrue(wait_until(lambda: not controller._op_lock.locked(), 2.0))
+
+    def test_watcher_outcome_message_names_scheduled_renewal(self):
+        controller = make_controller()
+        title, message = controller._watcher_outcome_message(
+            "renewed_changed",
+            {
+                "old_ip": "1.1.1.1",
+                "new_ip": "2.2.2.2",
+                "attempts": 1,
+                "event": {"source": "schedule", "event_id": "schedule:1"},
+            },
+        )
+        self.assertEqual(title, "IP Değiştirildi")
+        self.assertIn("Zamanlanmış yenileme", message)
+        self.assertNotIn("OpenCode limiti", message)
 
     def test_watcher_outcome_message_redacts_password(self):
         controller = make_controller()

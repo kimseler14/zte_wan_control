@@ -499,6 +499,8 @@ def build_arg_parser():
     parser.add_argument("--cooldown", type=float, default=None, help="Cooldown in seconds after a renewal cycle (watch-opencode)")
     parser.add_argument("--max-retries", type=int, default=None, help="Maximum automatic retries per limit event (watch-opencode)")
     parser.add_argument("--retry-delay", type=float, default=None, help="Delay in seconds before a retry attempt (watch-opencode)")
+    parser.add_argument("--interval-minutes", type=float, default=None, help="Scheduled WAN renewal interval in minutes (watch-opencode; default 60)")
+    parser.add_argument("--no-interval", action="store_true", help="Disable scheduled WAN renewal; watch OpenCode limits only (watch-opencode)")
     parser.add_argument("--once", action="store_true", help="Run a single watch-opencode poll and exit")
     return parser
 
@@ -539,6 +541,10 @@ def resolve_watch_options(args):
     effective["opencode_cooldown"] = pick(args.cooldown, "opencode_cooldown")
     effective["opencode_max_retries"] = pick(args.max_retries, "opencode_max_retries")
     effective["opencode_retry_delay"] = pick(args.retry_delay, "opencode_retry_delay")
+    effective["interval_renew_minutes"] = pick(args.interval_minutes, "interval_renew_minutes")
+    effective["interval_renew_enabled"] = pick(None, "interval_renew_enabled")
+    if getattr(args, "no_interval", False):
+        effective["interval_renew_enabled"] = False
     return effective
 
 
