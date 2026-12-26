@@ -4,12 +4,10 @@
 from __future__ import annotations
 
 import ctypes
-from datetime import datetime
-import json
+import math
 import os
 import sys
 import threading
-import traceback
 from http.server import HTTPServer
 from pathlib import Path
 import tkinter as tk
@@ -19,6 +17,20 @@ from PIL import Image, ImageDraw, ImageTk
 import pystray
 from pystray import MenuItem as Item
 
+from config_store import (
+    DEFAULT_CONFIG,
+    get_config_path,
+    load_config,
+    log_error,
+    sanitize_log_text,
+    save_config,
+    watcher_config_from_config,
+)
+from opencode_watcher import (
+    OpenCodeLimitWatcher,
+    acquire_watcher_mutex,
+    release_watcher_mutex,
+)
 from zte_wan_control import (
     ZTEAPIHandler,
     get_public_ip,
@@ -36,19 +48,19 @@ ERROR_ALREADY_EXISTS = 183
 EVENT_MODIFY_STATE = 0x0002
 WAIT_OBJECT_0 = 0x00000000
 
-DEFAULT_CONFIG = {
-    "ip": "192.168.1.1",
-    "user": "admin",
-    "password": "admin",
-    "delay": 5.0,
-    "port": 8000,
-    "auto_start_api": False,
-}
-
 STATE_COLORS = {
     "ready": (34, 197, 94, 255),      # Green
     "busy": (245, 158, 11, 255),      # Amber
     "error": (239, 68, 68, 255),      # Red
+}
+
+_WATCHER_STATE_LABELS = {
+    "stopped": "Kapalı",
+    "watching": "İzliyor",
+    "renewing": "Yenileniyor",
+    "cooldown": "Beklemede",
+    "fallback_log": "Log Yedek",
+    "error": "Hata",
 }
 
 
@@ -120,55 +132,6 @@ def ensure_stdio() -> None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
-
-
-def get_config_path() -> Path:
-    if sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
-        return base / "ZTEWanControl" / "config.json"
-    return Path.home() / ".config" / "zte_wan_control" / "config.json"
-
-
-def log_error(context: str) -> None:
-    """Append a timestamped traceback to error.log."""
-    try:
-        log_path = get_config_path().parent / "error.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        entry = f"[{stamp}] {context}\n{traceback.format_exc()}\n"
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(entry)
-    except Exception:
-        pass
-
-
-def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
-    path = get_config_path()
-    try:
-        if path.exists():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                for key, default_val in DEFAULT_CONFIG.items():
-                    if key in data and data[key] is not None:
-                        cfg[key] = type(default_val)(data[key])
-    except Exception:
-        pass
-    return cfg
-
-
-def save_config(cfg: dict) -> None:
-    path = get_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    sanitized = {
-        "ip": str(cfg.get("ip", DEFAULT_CONFIG["ip"])).strip() or DEFAULT_CONFIG["ip"],
-        "user": str(cfg.get("user", DEFAULT_CONFIG["user"])).strip() or DEFAULT_CONFIG["user"],
-        "password": str(cfg.get("password", DEFAULT_CONFIG["password"])),
-        "delay": float(cfg.get("delay", DEFAULT_CONFIG["delay"])),
-        "port": int(cfg.get("port", DEFAULT_CONFIG["port"])),
-        "auto_start_api": bool(cfg.get("auto_start_api", False)),
-    }
-    path.write_text(json.dumps(sanitized, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def get_startup_command() -> str:
@@ -270,6 +233,73 @@ def copy_to_clipboard(text: str) -> bool:
     return False
 
 
+def parse_settings_fields(
+    delay_text: str,
+    port_text: str,
+    cooldown_text: str,
+    max_retries_text: str,
+    poll_text: str,
+    retry_delay_text: str,
+) -> dict:
+    """Validate numeric Settings entries; return parsed values or raise ValueError(message)."""
+    try:
+        delay_val = float(str(delay_text).strip().replace(",", "."))
+        if not math.isfinite(delay_val) or delay_val < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("Bekleme süresi 0 veya daha büyük bir sayı olmalıdır.")
+
+    try:
+        port_val = int(str(port_text).strip())
+        if not (1 <= port_val <= 65535):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("Port 1 ile 65535 arasında bir tam sayı olmalıdır.")
+
+    try:
+        cooldown_val = float(str(cooldown_text).strip().replace(",", "."))
+        if not math.isfinite(cooldown_val) or cooldown_val < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("OpenCode bekleme süresi 0 veya daha büyük bir sayı olmalıdır.")
+
+    try:
+        raw_retries = str(max_retries_text).strip()
+        if not (
+            raw_retries.isdigit()
+            or (raw_retries.startswith("-") and raw_retries[1:].isdigit())
+        ):
+            raise ValueError
+        max_retries_val = int(raw_retries)
+        if max_retries_val < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("Maksimum deneme sayısı 0 veya daha büyük bir tam sayı olmalıdır.")
+
+    try:
+        poll_val = float(str(poll_text).strip().replace(",", "."))
+        if not math.isfinite(poll_val) or poll_val < 0.5:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("Yoklama aralığı en az 0,5 saniye olmalıdır.")
+
+    try:
+        retry_delay_val = float(str(retry_delay_text).strip().replace(",", "."))
+        if not math.isfinite(retry_delay_val) or retry_delay_val < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("Yeniden deneme gecikmesi 0 veya daha büyük bir sayı olmalıdır.")
+
+    return {
+        "delay": delay_val,
+        "port": port_val,
+        "cooldown": cooldown_val,
+        "max_retries": max_retries_val,
+        "poll_interval": poll_val,
+        "retry_delay": retry_delay_val,
+    }
+
+
 class TrayController:
     def __init__(self, start_minimized: bool = False) -> None:
         self.start_minimized = start_minimized
@@ -283,6 +313,9 @@ class TrayController:
         self._api_thread: threading.Thread | None = None
         self._api_lock = threading.Lock()
         self._settings_win: tk.Toplevel | None = None
+        self._watcher: OpenCodeLimitWatcher | None = None
+        self._watcher_lock = threading.Lock()
+        self._watcher_mutex_held = False
 
         self._icons = {state: create_tray_image(state) for state in STATE_COLORS}
         self.icon = pystray.Icon(
@@ -320,6 +353,9 @@ class TrayController:
         self._ip_var = tk.StringVar(value=f"Dış IP: {self.public_ip}")
         self._wan_var = tk.StringVar(value=f"WAN Durumu: {self._translate_wan_status(self.wan_status)}")
         self._state_var = tk.StringVar(value="Durum: Hazır")
+        self._watcher_var = tk.StringVar(
+            value=f"OpenCode İzleyici: {self._watcher_state_label()}"
+        )
 
         ttk.Label(frame, text=APP_NAME, font=("Segoe UI", 12, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 8)
@@ -331,28 +367,38 @@ class TrayController:
             row=2, column=0, columnspan=2, sticky="w", pady=2
         )
         ttk.Label(frame, textvariable=self._state_var, foreground="#555555").grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(2, 12)
+            row=3, column=0, columnspan=2, sticky="w", pady=(2, 2)
         )
+        ttk.Label(frame, textvariable=self._watcher_var, font=("Segoe UI", 10)).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(0, 2)
+        )
+
+        self._watcher_btn = ttk.Button(
+            frame,
+            text=self._watcher_button_text(),
+            command=self.on_toggle_opencode_watcher,
+        )
+        self._watcher_btn.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 10))
 
         self._reconnect_btn = ttk.Button(
             frame,
             text="IP Değiştir (Yeniden Bağlan)",
             command=self.on_reconnect,
         )
-        self._reconnect_btn.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8), ipady=4)
+        self._reconnect_btn.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 8), ipady=4)
 
         row_btns1 = ttk.Frame(frame)
-        row_btns1.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        row_btns1.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Button(row_btns1, text="IP Kopyala", command=self.on_copy_ip, width=16).pack(side="left", padx=(0, 6))
         ttk.Button(row_btns1, text="Yenile", command=self.on_refresh, width=16).pack(side="left")
 
         row_btns2 = ttk.Frame(frame)
-        row_btns2.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        row_btns2.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         ttk.Button(row_btns2, text="İnterneti Aç", command=self.on_enable, width=16).pack(side="left", padx=(0, 6))
         ttk.Button(row_btns2, text="İnterneti Kapat", command=self.on_disable, width=16).pack(side="left")
 
         row_btns3 = ttk.Frame(frame)
-        row_btns3.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        row_btns3.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         ttk.Button(row_btns3, text="Ayarlar...", command=self.on_open_settings, width=16).pack(side="left", padx=(0, 6))
         ttk.Button(row_btns3, text="Tepsiye Gizle", command=self.hide_panel, width=16).pack(side="left")
 
@@ -362,7 +408,7 @@ class TrayController:
             font=("Segoe UI", 8),
             foreground="#666666",
             wraplength=260,
-        ).grid(row=8, column=0, columnspan=2, sticky="w")
+        ).grid(row=10, column=0, columnspan=2, sticky="w")
 
         self.root.update_idletasks()
         w = self.root.winfo_width()
@@ -383,6 +429,12 @@ class TrayController:
             else:
                 self._state_var.set("Durum: Hazır")
                 self._reconnect_btn.state(["!disabled"])
+            watcher_var = getattr(self, "_watcher_var", None)
+            if watcher_var is not None:
+                watcher_var.set(f"OpenCode İzleyici: {self._watcher_state_label()}")
+            watcher_btn = getattr(self, "_watcher_btn", None)
+            if watcher_btn is not None:
+                watcher_btn.configure(text=self._watcher_button_text())
         except Exception:
             pass
         self.root.after(500, self._poll_ui)
@@ -431,8 +483,11 @@ class TrayController:
             pass
 
     def _notify(self, title: str, message: str) -> None:
+        secrets = self._watcher_secrets()
+        safe_title = sanitize_log_text(str(title), secrets)
+        safe_message = sanitize_log_text(str(message), secrets)
         try:
-            self.icon.notify(message, title)
+            self.icon.notify(safe_message, safe_title)
         except Exception:
             pass
 
@@ -454,6 +509,11 @@ class TrayController:
                 self.on_toggle_api,
                 checked=lambda item: self.is_api_running(),
             ),
+            Item(
+                lambda item: f"OpenCode Limit İzleyici ({self._watcher_state_label()})",
+                self.on_toggle_opencode_watcher,
+                checked=lambda item: self.is_watcher_running(),
+            ),
             Item("Ayarlar...", self.on_open_settings),
             Item(
                 "Windows ile Başlat",
@@ -474,7 +534,7 @@ class TrayController:
             try:
                 fn()
             except Exception:
-                log_error("Background operation failed")
+                log_error("Background operation failed", secrets=self._watcher_secrets())
             finally:
                 self.busy = False
                 self._op_lock.release()
@@ -592,6 +652,7 @@ class TrayController:
             httpd.zte_user = self.config["user"]
             httpd.zte_password = self.config["password"]
             httpd.zte_delay = float(self.config["delay"])
+            httpd.op_lock = self._op_lock
             self._api_server = httpd
             self._api_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
             self._api_thread.start()
@@ -661,11 +722,28 @@ class TrayController:
         frame = ttk.Frame(win, padding=16)
         frame.grid(row=0, column=0, sticky="nsew")
 
-        ip_var = tk.StringVar(value=str(self.config.get("ip", "192.168.1.1")))
-        user_var = tk.StringVar(value=str(self.config.get("user", "admin")))
-        pass_var = tk.StringVar(value=str(self.config.get("password", "admin")))
-        delay_var = tk.StringVar(value=str(self.config.get("delay", 5.0)))
-        port_var = tk.StringVar(value=str(self.config.get("port", 8000)))
+        ip_var = tk.StringVar(value=str(self.config.get("ip", DEFAULT_CONFIG["ip"])))
+        user_var = tk.StringVar(value=str(self.config.get("user", DEFAULT_CONFIG["user"])))
+        pass_var = tk.StringVar(value=str(self.config.get("password", DEFAULT_CONFIG["password"])))
+        delay_var = tk.StringVar(value=str(self.config.get("delay", DEFAULT_CONFIG["delay"])))
+        port_var = tk.StringVar(value=str(self.config.get("port", DEFAULT_CONFIG["port"])))
+        db_path_var = tk.StringVar(value=str(self.config.get("opencode_db_path", "") or ""))
+        log_path_var = tk.StringVar(value=str(self.config.get("opencode_log_path", "") or ""))
+        cooldown_var = tk.StringVar(
+            value=str(self.config.get("opencode_cooldown", DEFAULT_CONFIG["opencode_cooldown"]))
+        )
+        max_retries_var = tk.StringVar(
+            value=str(self.config.get("opencode_max_retries", DEFAULT_CONFIG["opencode_max_retries"]))
+        )
+        poll_var = tk.StringVar(
+            value=str(self.config.get("opencode_poll_interval", DEFAULT_CONFIG["opencode_poll_interval"]))
+        )
+        retry_delay_var = tk.StringVar(
+            value=str(self.config.get("opencode_retry_delay", DEFAULT_CONFIG["opencode_retry_delay"]))
+        )
+        watch_enabled_var = tk.BooleanVar(
+            value=bool(self.config.get("opencode_watch_enabled", True))
+        )
         api_auto_var = tk.BooleanVar(value=bool(self.config.get("auto_start_api", False)))
         startup_var = tk.BooleanVar(value=is_startup_enabled())
 
@@ -675,19 +753,28 @@ class TrayController:
             ("Şifre:", pass_var, True),
             ("Bekleme Süresi (sn):", delay_var, False),
             ("Yerel API Portu:", port_var, False),
+            ("OpenCode DB Yolu (isteğe bağlı):", db_path_var, False),
+            ("OpenCode Log Yolu (isteğe bağlı):", log_path_var, False),
+            ("OpenCode Cooldown (sn):", cooldown_var, False),
+            ("OpenCode Maks. Deneme:", max_retries_var, False),
+            ("OpenCode Yoklama Aralığı (sn):", poll_var, False),
+            ("OpenCode Yeniden Deneme Gecikmesi (sn):", retry_delay_var, False),
         ]
 
         for idx, (label_text, var, is_secret) in enumerate(fields):
             ttk.Label(frame, text=label_text).grid(row=idx, column=0, sticky="w", pady=4, padx=(0, 12))
-            entry = ttk.Entry(frame, textvariable=var, width=28, show="*" if is_secret else "")
+            entry = ttk.Entry(frame, textvariable=var, width=36, show="*" if is_secret else "")
             entry.grid(row=idx, column=1, sticky="ew", pady=4)
 
         row_idx = len(fields)
         ttk.Checkbutton(frame, text="Açılışta Yerel API Sunucusunu Başlat", variable=api_auto_var).grid(
             row=row_idx, column=0, columnspan=2, sticky="w", pady=(8, 2)
         )
+        ttk.Checkbutton(frame, text="OpenCode Limit İzleyiciyi Başlat", variable=watch_enabled_var).grid(
+            row=row_idx + 1, column=0, columnspan=2, sticky="w", pady=(2, 2)
+        )
         ttk.Checkbutton(frame, text="Windows Başlangıcında Otomatik Çalıştır", variable=startup_var).grid(
-            row=row_idx + 1, column=0, columnspan=2, sticky="w", pady=(2, 10)
+            row=row_idx + 2, column=0, columnspan=2, sticky="w", pady=(2, 10)
         )
 
         def on_close():
@@ -696,45 +783,56 @@ class TrayController:
 
         def on_save():
             try:
-                delay_val = float(delay_var.get().strip().replace(",", "."))
-                if delay_val < 0:
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Geçersiz Değer", "Bekleme süresi 0 veya daha büyük bir sayı olmalıdır.", parent=win)
-                return
-
-            try:
-                port_val = int(port_var.get().strip())
-                if not (1 <= port_val <= 65535):
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Geçersiz Değer", "Port 1 ile 65535 arasında bir tam sayı olmalıdır.", parent=win)
+                vals = parse_settings_fields(
+                    delay_var.get(),
+                    port_var.get(),
+                    cooldown_var.get(),
+                    max_retries_var.get(),
+                    poll_var.get(),
+                    retry_delay_var.get(),
+                )
+            except ValueError as exc:
+                messagebox.showerror("Geçersiz Değer", str(exc), parent=win)
                 return
 
             new_cfg = {
-                "ip": ip_var.get().strip() or "192.168.1.1",
-                "user": user_var.get().strip() or "admin",
+                "ip": ip_var.get().strip() or DEFAULT_CONFIG["ip"],
+                "user": user_var.get().strip() or DEFAULT_CONFIG["user"],
                 "password": pass_var.get(),
-                "delay": delay_val,
-                "port": port_val,
+                "delay": vals["delay"],
+                "port": vals["port"],
                 "auto_start_api": bool(api_auto_var.get()),
+                "opencode_watch_enabled": bool(watch_enabled_var.get()),
+                "opencode_db_path": db_path_var.get().strip(),
+                "opencode_log_path": log_path_var.get().strip(),
+                "opencode_poll_interval": vals["poll_interval"],
+                "opencode_cooldown": vals["cooldown"],
+                "opencode_max_retries": vals["max_retries"],
+                "opencode_retry_delay": vals["retry_delay"],
             }
-            save_config(new_cfg)
-            self.config = load_config()
-            set_startup_enabled(bool(startup_var.get()))
+            try:
+                self.apply_settings(new_cfg)
+                set_startup_enabled(bool(startup_var.get()))
+            except Exception:
+                secrets = self._watcher_secrets()
+                new_password = new_cfg.get("password")
+                if isinstance(new_password, str) and new_password and new_password not in secrets:
+                    secrets = secrets + (new_password,)
+                log_error("Failed to apply settings", secrets=secrets)
+                messagebox.showerror(
+                    "Hata",
+                    "Ayarlar kaydedilemedi. Ayrıntılar error.log dosyasında.",
+                    parent=win,
+                )
+                return
 
-            if self.is_api_running():
-                self.stop_api_server(notify_user=False)
-                self.start_api_server(notify_user=True)
-
-            self._refresh_ui()
             self._notify(APP_NAME, "Ayarlar kaydedildi.")
             on_close()
 
         win.protocol("WM_DELETE_WINDOW", on_close)
 
         btn_frame = ttk.Frame(frame)
-        btn_frame.grid(row=row_idx + 2, column=0, columnspan=2, sticky="e", pady=(4, 0))
+        btn_frame.grid(row=row_idx + 3, column=0, columnspan=2, sticky="e", pady=(4, 0))
         ttk.Button(btn_frame, text="İptal", command=on_close).pack(side="right", padx=(6, 0))
         ttk.Button(btn_frame, text="Kaydet", command=on_save).pack(side="right")
 
@@ -745,8 +843,242 @@ class TrayController:
         y = (win.winfo_screenheight() - h) // 2
         win.geometry(f"+{x}+{y}")
 
+    # -- OpenCode limit watcher -------------------------------------------
+
+    def _watcher_secrets(self) -> tuple[str, ...]:
+        cfg = getattr(self, "config", None)
+        if not isinstance(cfg, dict):
+            return ()
+        password = cfg.get("password")
+        if isinstance(password, str) and password:
+            return (password,)
+        return ()
+
+    def _watcher_snapshot(self) -> dict | None:
+        watcher = getattr(self, "_watcher", None)
+        if watcher is None:
+            return None
+        try:
+            snap = watcher.snapshot()
+        except Exception:
+            return None
+        return snap if isinstance(snap, dict) else None
+
+    def _watcher_state_key(self) -> str:
+        snap = self._watcher_snapshot()
+        if snap is None:
+            return "stopped"
+        state = snap.get("state")
+        if state in _WATCHER_STATE_LABELS:
+            return state
+        return "stopped"
+
+    def _watcher_state_label(self) -> str:
+        return _WATCHER_STATE_LABELS.get(self._watcher_state_key(), "Kapalı")
+
+    def _watcher_button_text(self) -> str:
+        return "İzleyiciyi Kapat" if self.is_watcher_running() else "İzleyiciyi Aç"
+
+    def is_watcher_running(self) -> bool:
+        watcher = getattr(self, "_watcher", None)
+        if watcher is None:
+            return False
+        try:
+            return bool(watcher.is_running())
+        except Exception:
+            return False
+
+    def start_opencode_watcher(self) -> bool:
+        """Start the in-process watcher with the shared op lock and mutex guard."""
+        started = False
+        with self._watcher_lock:
+            existing = self._watcher
+            if existing is not None:
+                try:
+                    if existing.is_running():
+                        return True
+                except Exception:
+                    pass
+                try:
+                    existing.stop()
+                except Exception:
+                    pass
+                self._watcher = None
+
+            cfg_snapshot = dict(self.config)
+            password = cfg_snapshot.get("password")
+            secrets = (password,) if isinstance(password, str) and password else ()
+
+            if not self._watcher_mutex_held:
+                try:
+                    acquired = acquire_watcher_mutex()
+                except Exception:
+                    acquired = False
+                if not acquired:
+                    self._notify(
+                        "OpenCode İzleyici",
+                        "Başka bir OpenCode izleyicisi zaten çalışıyor.",
+                    )
+                    return False
+                self._watcher_mutex_held = True
+
+            def reconnect_fn():
+                return reconnect_wan(
+                    cfg_snapshot.get("ip", DEFAULT_CONFIG["ip"]),
+                    cfg_snapshot.get("user", DEFAULT_CONFIG["user"]),
+                    cfg_snapshot.get("password", DEFAULT_CONFIG["password"]),
+                    float(cfg_snapshot.get("delay", DEFAULT_CONFIG["delay"])),
+                    quiet=True,
+                )
+
+            try:
+                watcher = OpenCodeLimitWatcher(
+                    watcher_config_from_config(cfg_snapshot),
+                    reconnect_fn,
+                    self._op_lock,
+                    on_event=self._on_watcher_event,
+                    secrets=secrets,
+                )
+                watcher.start()
+                if not watcher.is_running():
+                    raise RuntimeError("watcher thread failed to start")
+            except Exception:
+                log_error("Failed to start OpenCode watcher", secrets=secrets)
+                try:
+                    if self._watcher_mutex_held:
+                        release_watcher_mutex()
+                except Exception:
+                    pass
+                self._watcher_mutex_held = False
+                self._notify("OpenCode İzleyici", "OpenCode izleyici başlatılamadı.")
+                return False
+
+            self._watcher = watcher
+            started = True
+
+        if started:
+            try:
+                self._refresh_ui()
+            except Exception:
+                pass
+        return started
+
+    def stop_opencode_watcher(self) -> None:
+        """Stop the watcher, waiting for any in-flight WAN restore, and release the mutex."""
+        with self._watcher_lock:
+            watcher = getattr(self, "_watcher", None)
+            self._watcher = None
+            if watcher is not None:
+                try:
+                    watcher.stop()
+                except Exception:
+                    try:
+                        log_error("Failed to stop OpenCode watcher", secrets=self._watcher_secrets())
+                    except Exception:
+                        pass
+            if getattr(self, "_watcher_mutex_held", False):
+                try:
+                    release_watcher_mutex()
+                except Exception:
+                    pass
+                self._watcher_mutex_held = False
+        try:
+            self._refresh_ui()
+        except Exception:
+            pass
+
+    def restart_opencode_watcher(self) -> bool:
+        self.stop_opencode_watcher()
+        cfg = getattr(self, "config", None)
+        if not isinstance(cfg, dict):
+            return False
+        if not bool(cfg.get("opencode_watch_enabled", True)):
+            return False
+        return self.start_opencode_watcher()
+
+    def on_toggle_opencode_watcher(self, icon=None, item=None) -> None:
+        if self.is_watcher_running():
+            self.stop_opencode_watcher()
+            self._notify("OpenCode İzleyici", "OpenCode limit izleyici durduruldu.")
+        else:
+            if self.start_opencode_watcher():
+                self._notify("OpenCode İzleyici", "OpenCode limit izleyici başlatıldı.")
+
+    def _watcher_outcome_message(self, outcome: str, result: dict, secrets=()) -> tuple[str, str]:
+        old_ip = sanitize_log_text(str(result.get("old_ip") or "?"), secrets)
+        new_ip = sanitize_log_text(str(result.get("new_ip") or "?"), secrets)
+        error_text = result.get("error") or result.get("error_kind") or "bilinmeyen hata"
+        error_text = sanitize_log_text(str(error_text), secrets)
+        attempts = result.get("attempts") or 0
+        if outcome == "renewed_changed":
+            title, message = "IP Değiştirildi", f"OpenCode limiti tetikledi: {old_ip} -> {new_ip}"
+        elif outcome == "renewed_unchanged":
+            title, message = (
+                "IP Değişmedi",
+                f"OpenCode limiti tetikledi ancak IP aynı kaldı: {new_ip}",
+            )
+        elif outcome == "renewed_ip_unverified":
+            title, message = (
+                "IP Değişimi Doğrulanamadı",
+                "WAN yenilendi ancak yeni IP adresi okunamadı.",
+            )
+        elif outcome == "renewed_no_internet":
+            title, message = (
+                "İnternet Bağlantısı Yok",
+                f"WAN yenilendi ({old_ip} -> {new_ip}) ancak internet bağlantısı doğrulanamadı.",
+            )
+        elif outcome == "failed":
+            title, message = (
+                "IP Değiştirme Başarısız",
+                f"OpenCode limiti sonrası WAN yenilenemedi ({attempts} deneme): {error_text}",
+            )
+        else:
+            title, message = "OpenCode Limit İzleyici", f"Sonuç: {outcome}"
+        return sanitize_log_text(title, secrets), sanitize_log_text(message, secrets)
+
+    def _on_watcher_event(self, result: dict) -> None:
+        if not isinstance(result, dict):
+            return
+        status = result.get("status")
+        outcome = result.get("outcome")
+        if not outcome or status in ("suppressed_cooldown", "skipped_busy"):
+            return
+        try:
+            if outcome.startswith("renewed_"):
+                new_ip = result.get("new_ip")
+                if isinstance(new_ip, str) and new_ip:
+                    self.public_ip = new_ip
+                if result.get("internet_connected") is False:
+                    self.wan_status = "Unknown"
+                    self._refresh_ui("error")
+                else:
+                    self.wan_status = "Enabled"
+                    self._refresh_ui("ready")
+            elif outcome == "failed":
+                self.wan_status = "Error"
+                self._refresh_ui("error")
+        except Exception:
+            pass
+        secrets = self._watcher_secrets()
+        title, message = self._watcher_outcome_message(outcome, result, secrets)
+        self._notify(title, message)
+
+    def apply_settings(self, new_cfg: dict) -> None:
+        """Persist settings, reload them, and restart API/watcher with the new values."""
+        save_config(new_cfg)
+        self.config = load_config()
+        if self.is_api_running():
+            self.stop_api_server(notify_user=False)
+            self.start_api_server(notify_user=True)
+        self.restart_opencode_watcher()
+        self._refresh_ui()
+
     def on_exit(self, icon=None, item=None) -> None:
         self._stop_event.set()
+        try:
+            self.stop_opencode_watcher()
+        except Exception:
+            pass
         self.stop_api_server(notify_user=False)
         try:
             self.icon.stop()
@@ -762,13 +1094,15 @@ class TrayController:
             icon.visible = True
             if self.config.get("auto_start_api"):
                 self.start_api_server(notify_user=False)
+            if self.config.get("opencode_watch_enabled", True):
+                self.start_opencode_watcher()
             self._notify(APP_NAME, "ZTE WAN Control sağ alt sistem tepsisinde çalışıyor.")
             ip_addr = get_public_ip(quiet=True)
             if ip_addr:
                 self.public_ip = ip_addr
             self._refresh_ui("ready" if ip_addr else "error")
         except Exception:
-            log_error("Startup background task failed")
+            log_error("Startup background task failed", secrets=self._watcher_secrets())
 
     def run(self) -> None:
         self.icon.run_detached(setup=self._startup_background_tasks)
@@ -776,6 +1110,10 @@ class TrayController:
             self.root.mainloop()
         finally:
             self._stop_event.set()
+            try:
+                self.stop_opencode_watcher()
+            except Exception:
+                pass
             self.stop_api_server(notify_user=False)
             try:
                 self.icon.stop()
