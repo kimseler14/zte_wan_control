@@ -12,6 +12,7 @@ A lightweight, cross-platform CLI and API tool to control the WAN (Internet) con
 - **Local API Server**: Run a lightweight HTTP API server to control your router from other apps, scripts, or shortcuts.
 - **Session Bypass**: Automatically bypasses mandatory password change prompts (common on Turk Telekom routers).
 - **Windows System Tray App**: Run in the background with a system tray icon (bottom-right) for one-click IP renewal, WAN enable/disable, live public IP display & copy, settings dialog, local API toggle, and Windows startup integration.
+- **OpenCode Limit Watcher**: Monitors the local OpenCode database (falling back to the OpenCode log when the database cannot be read) for quota/rate-limit errors (`provider.free-limit`, `provider.quota`, HTTP 429/402) and automatically renews your WAN IP through the router, with a cooldown, bounded retries, and desktop notifications. Runs inside the tray app or headless via the `watch-opencode` CLI.
 - **Cross-Platform**: Works on Linux, Windows (7/8/8.1/10/11), and macOS. Available as standalone compiled executables!
 
 ## Download & Installation
@@ -37,7 +38,8 @@ Double-clicking `ZTEWanControl.exe` (or running `python zte_wan_control.py` with
 - **Güncel IP'yi Kopyala / Yenile**: View your current public IP & WAN status and copy the IP to the clipboard.
 - **İnterneti Aç / Kapat**: Enable or disable WAN directly from the tray menu.
 - **Yerel API Sunucusu**: Toggle the local HTTP API server (`127.0.0.1:<port>`) on/off.
-- **Ayarlar...**: Configure router IP, username, password, reconnect delay, API port, and startup options (persisted in `%APPDATA%\ZTEWanControl\config.json`).
+- **OpenCode Limit İzleyici (<durum>)**: Start/stop the in-process OpenCode limit watcher from the tray menu; the label shows the live state (`İzliyor`, `Yenileniyor`, `Beklemede`, `Log Yedek`, `Hata`, `Kapalı`). The control panel also shows the watcher status and has an `İzleyiciyi Aç/Kapat` button.
+- **Ayarlar...**: Configure router IP, username, password, reconnect delay, API port, startup options, and the OpenCode watcher (checkbox `OpenCode Limit İzleyiciyi Başlat`, optional DB/log paths, cooldown, max retries, poll interval, retry delay; persisted in `%APPDATA%\ZTEWanControl\config.json`).
 - **Windows ile Başlat**: Toggle automatic startup with Windows (current user, no admin rights required).
 
 To build and install `ZTEWanControl.exe` locally on Windows:
@@ -86,6 +88,42 @@ Once the API is running, you can make HTTP GET or POST requests:
 
 - `GET / POST http://localhost:8000/reconnect`
   Returns: `{"success": true}`
+
+### OpenCode Limit Watcher
+
+`ZTEWanControl` can watch your local OpenCode installation for free-tier quota / rate-limit errors and automatically reconnect the WAN to obtain a new public IP.
+
+- **Sources**: reads the OpenCode SQLite database read-only (`opencode.db`, `session_message` table) and falls back to the OpenCode log (`log/opencode.log`) when the database is missing, locked, or unreadable. Only `level=ERROR` log lines with structured quota/limit indicators are matched.
+- **Triggers**: rows/events with `provider.free-limit`, `provider.quota`, or HTTP status 429/402 (aborted, invalid, transport, 400, and 401 errors are excluded).
+- **Behavior**: after a limit event the watcher acquires the same single-flight operation lock used by the tray UI and local API, runs `reconnect_wan` (up to `1 + opencode_max_retries` attempts), applies a cooldown so bursts and duplicate `assistant`/`idle` pairs trigger only one renewal, and sends a desktop notification per outcome (`IP Değiştirildi`, `IP Değişmedi`, `IP Değişimi Doğrulanamadı`, `İnternet Bağlantısı Yok`, `IP Değiştirme Başarısız`). Existing sessions are never resumed automatically.
+- **Defaults** (persisted in `config.json`):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `opencode_watch_enabled` | `true` | Start the watcher automatically with the tray app |
+| `opencode_db_path` | `""` | OpenCode `opencode.db` path; empty = `$XDG_DATA_HOME/opencode/opencode.db` if `XDG_DATA_HOME` is set, else `~/.local/share/opencode/opencode.db` |
+| `opencode_log_path` | `""` | OpenCode log path; empty = `log/opencode.log` under the same OpenCode data folder |
+| `opencode_poll_interval` | `2.0` | Polling interval in seconds (minimum `0.5`) |
+| `opencode_cooldown` | `60.0` | Minimum seconds between automatic renewals |
+| `opencode_max_retries` | `1` | Retries after the first failed/unchanged attempt (`0` = no retry) |
+| `opencode_retry_delay` | `5.0` | Seconds to wait between attempts |
+
+- **Settings dialog fields**: `OpenCode Limit İzleyiciyi Başlat` checkbox, DB path (optional), log path (optional), cooldown (sn), max retry count, poll interval (sn), and retry delay (sn). Invalid numbers are rejected on Save without changing the running watcher.
+- **Headless CLI**:
+
+```bash
+# Run the watcher in the foreground (uses saved config.json for omitted values)
+./zte_wan_control watch-opencode
+
+# One poll cycle and exit (useful for scripts / testing)
+./zte_wan_control watch-opencode --once
+
+# Override watcher options explicitly
+./zte_wan_control watch-opencode --db-path /path/to/opencode.db --log-path /path/to/opencode.log \
+  --poll-interval 2.0 --cooldown 60.0 --max-retries 1 --retry-delay 5.0
+```
+
+`watch-opencode` does not import `tkinter`, `PIL`, or `pystray`; omitted `--ip`, `--user`, `--password`, and `--delay` flags are read from `config.json`. Only one watcher may run at a time: the tray app and CLI share a cross-process lock, so starting a second watcher exits with an error instead of running twice.
 
 ### Desktop Shortcuts
 

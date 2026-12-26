@@ -12,6 +12,7 @@ ZTE marka modemlerin (özellikle Türk Telekom ZTE modemlerinde test edilmiştir
 - **Yerel API Sunucusu**: Diğer uygulamalardan, scriptlerden veya masaüstü kısayollarından modeminizi kontrol etmek için hafif bir HTTP API sunucusu çalıştırın.
 - **Zorunlu Şifre Ekranını Atlama**: Türk Telekom modemlerinde sıkça karşılaşılan "Şifrenizi Değiştirin" ekranını otomatik olarak atlar.
 - **Windows Sistem Tepsisi (System Tray)**: Sağ altta (bildirim alanında) çalışan simge ile tek tıkla IP değiştirme, WAN açma/kapatma, güncel IP görüntüleme ve kopyalama, ayarlar penceresi, yerel API sunucusu ve Windows ile otomatik başlatma desteği.
+- **OpenCode Limit İzleyici**: Yerel OpenCode veritabanını (veritabanı okunamıyorsa OpenCode günlüğünü) kota/hız limiti hataları (`provider.free-limit`, `provider.quota`, HTTP 429/402) için izler ve bekleme süresi, sınırlı yeniden deneme ve masaüstü bildirimleriyle WAN IP adresinizi modem üzerinden otomatik olarak yeniler. Sistem tepsisi uygulaması içinde veya `watch-opencode` CLI ile arka planda çalışır.
 - **Çapraz Platform**: Linux, Windows (7/8/8.1/10/11) ve macOS üzerinde çalışır. Bağımsız çalıştırılabilir (exe/bin) dosyaları mevcuttur!
 
 ## İndirme ve Kurulum
@@ -37,7 +38,8 @@ python zte_wan_control.py --help
 - **Güncel IP'yi Kopyala / Durumu Yenile**: Anlık dış IP adresinizi ve WAN durumunu gösterir, tek tıkla panoya kopyalar.
 - **İnterneti Aç / Kapat**: Modem WAN bağlantısını menüden açıp kapatır.
 - **Yerel API Sunucusu**: Yerel HTTP API sunucusunu (`127.0.0.1:<port>`) arka planda açıp kapatır.
-- **Ayarlar...**: Modem IP, kullanıcı adı, şifre, bekleme süresi, API portu ve başlangıç ayarlarını kaydeder (`%APPDATA%\ZTEWanControl\config.json`).
+- **OpenCode Limit İzleyici (<durum>)**: OpenCode limit izleyiciyi tepsi menüsünden açıp kapatır; etiket anlık durumu gösterir (`İzliyor`, `Yenileniyor`, `Beklemede`, `Log Yedek`, `Hata`, `Kapalı`). Kontrol paneli de izleyici durumunu gösterir ve `İzleyiciyi Aç/Kapat` düğmesini içerir.
+- **Ayarlar...**: Modem IP, kullanıcı adı, şifre, bekleme süresi, API portu, başlangıç ayarları ve OpenCode izleyici ayarlarını (`OpenCode Limit İzleyiciyi Başlat` onay kutusu, isteğe bağlı DB/log yolları, bekleme süresi, en fazla deneme, yoklama aralığı, yeniden deneme gecikmesi) kaydeder (`%APPDATA%\ZTEWanControl\config.json`).
 - **Windows ile Başlat**: Yönetici izni gerektirmeden Windows açılışında otomatik çalışmayı açıp kapatır.
 
 Windows'ta `.exe` dosyasını kendiniz derleyip kurmak için:
@@ -86,6 +88,42 @@ API çalışırken aşağıdaki HTTP GET veya POST isteklerini atabilirsiniz:
 
 - `GET / POST http://localhost:8000/reconnect`
   Dönen Yanıt: `{"success": true}`
+
+### OpenCode Limit İzleyici
+
+`ZTEWanControl`, yerel OpenCode kurulumunuzu ücretsiz kota / hız limiti hataları için izleyebilir ve yeni bir genel IP almak için WAN bağlantısını otomatik olarak yeniden bağlayabilir.
+
+- **Kaynaklar**: OpenCode SQLite veritabanını salt okunur olarak okur (`opencode.db`, `session_message` tablosu); veritabanı yoksa, kilitliyse veya okunamıyorsa OpenCode günlüğüne (`log/opencode.log`) düşer. Günlükte yalnızca yapılandırılmış kota/limit göstergesi içeren `level=ERROR` satırları eşleştirilir.
+- **Tetikleyiciler**: `provider.free-limit`, `provider.quota` veya HTTP 429/402 durum kodu içeren satır/olaylar (aborted, invalid, transport, 400 ve 401 hataları hariç tutulur).
+- **Davranış**: Limit olayından sonra izleyici, tepsi arayüzü ve yerel API ile aynı tek uçuşlu işlem kilidini alır, `reconnect_wan` çalıştırır (en fazla `1 + opencode_max_retries` deneme), patlamaların ve yinelenen `assistant`/`idle` çiftlerinin yalnızca bir yenileme tetiklemesi için bekleme süresi uygular ve her sonuç için masaüstü bildirimi gönderir (`IP Değiştirildi`, `IP Değişmedi`, `IP Değişimi Doğrulanamadı`, `İnternet Bağlantısı Yok`, `IP Değiştirme Başarısız`). Mevcut oturumlar otomatik olarak sürdürülmez.
+- **Varsayılanlar** (`config.json` içinde saklanır):
+
+| Anahtar | Varsayılan | Anlamı |
+| --- | --- | --- |
+| `opencode_watch_enabled` | `true` | İzleyiciyi tepsi uygulamasıyla otomatik başlat |
+| `opencode_db_path` | `""` | OpenCode `opencode.db` yolu; boşsa `XDG_DATA_HOME` tanımlıysa `$XDG_DATA_HOME/opencode/opencode.db`, değilse `~/.local/share/opencode/opencode.db` |
+| `opencode_log_path` | `""` | OpenCode günlük yolu; boşsa aynı OpenCode veri klasörü altında `log/opencode.log` |
+| `opencode_poll_interval` | `2.0` | Yoklama aralığı (saniye, en az `0.5`) |
+| `opencode_cooldown` | `60.0` | Otomatik yenilemeler arasındaki en kısa süre (saniye) |
+| `opencode_max_retries` | `1` | İlk başarısız/değişmeyen denemeden sonraki yeniden deneme sayısı (`0` = deneme yok) |
+| `opencode_retry_delay` | `5.0` | Denemeler arasındaki bekleme (saniye) |
+
+- **Ayarlar penceresi alanları**: `OpenCode Limit İzleyiciyi Başlat` onay kutusu, DB yolu (isteğe bağlı), günlük yolu (isteğe bağlı), bekleme süresi (sn), en fazla deneme sayısı, yoklama aralığı (sn) ve yeniden deneme gecikmesi (sn). Geçersiz sayılar Kaydet sırasında reddedilir ve çalışan izleyici değiştirilmez.
+- **Arka plan CLI**:
+
+```bash
+# İzleyiciyi ön planda çalıştır (belirtilmeyen değerler için kayıtlı config.json kullanılır)
+./zte_wan_control watch-opencode
+
+# Tek yoklama döngüsü çalıştır ve çık (scriptler / testler için)
+./zte_wan_control watch-opencode --once
+
+# İzleyici seçeneklerini açıkça geçersiz kıl
+./zte_wan_control watch-opencode --db-path /path/to/opencode.db --log-path /path/to/opencode.log \
+  --poll-interval 2.0 --cooldown 60.0 --max-retries 1 --retry-delay 5.0
+```
+
+`watch-opencode` komutu `tkinter`, `PIL` veya `pystray` içe aktarmaz; belirtilmeyen `--ip`, `--user`, `--password` ve `--delay` bayrakları `config.json` dosyasından okunur. Aynı anda yalnızca bir izleyici çalışabilir: tepsi uygulaması ve CLI süreçler arası bir kilidi paylaşır; ikinci bir izleyici başlatmak iki kez çalışmak yerine hatayla çıkar.
 
 ### Masaüstü Kısayolları Oluşturma
 
