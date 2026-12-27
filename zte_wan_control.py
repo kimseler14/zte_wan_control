@@ -5,6 +5,7 @@ import hashlib
 import base64
 import re
 import argparse
+import ipaddress
 import time
 import sys
 import threading
@@ -12,6 +13,9 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives import serialization
 
 REQUEST_TIMEOUT = 10
+CONNECT_POLL_ATTEMPTS = 12
+CONNECT_POLL_INTERVAL = 2.0
+INTERNET_CHECK_HOSTS = (("8.8.8.8", 53), ("1.1.1.1", 53), ("9.9.9.9", 53))
 
 
 class ZTERouterError(Exception):
@@ -157,6 +161,68 @@ def _classify_login_error(exc: Exception) -> str:
     return "router_error"
 
 
+def _open_wan_view(session, ip, token):
+    """Load the WAN config view on an existing session and return the view token."""
+    url_view = f"http://{ip}/?_type=menuView&_tag=ethWanConfig&Menu3Location=0&_sessionTOKEN={token}"
+    r_view = session.get(url_view, headers={"X-Requested-With": "XMLHttpRequest"}, timeout=REQUEST_TIMEOUT)
+    m_view_token = re.search(r"_sessionTmpToken\s*=\s*\"([^\"]*)\"", r_view.text)
+    if m_view_token:
+        token = decode_hex_string(m_view_token.group(1))
+    return token
+
+
+def _apply_wan_state(session, ip, token, enable):
+    """Apply WAN enable/disable on an already logged-in session.
+
+    Returns ``(ok, error_message, error_kind, token)``.
+    """
+    token = _open_wan_view(session, ip, token)
+    enable_val = "1" if enable else "0"
+    payload = (
+        f"IF_ACTION=Apply&Enable={enable_val}&_InstID=IGD.WD1.WCD1.WCPPP1"
+        f"&mode=route&linkMode=PPP&uplink=2&xdslMode=NULL&wantype=pppoe"
+        f"&_sessionTOKEN={token}"
+    )
+    check_header = sign_data(payload)
+    url = f"http://{ip}/?_type=menuData&_tag=wan_internet_lua.lua&TypeUplink=2&pageType=0&_sessionTOKEN={token}"
+    headers = {
+        "Check": check_header,
+        "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "Accept": "application/xml, text/xml, */*; q=0.01",
+        "Accept-Language": "tr-TR,tr;q=0.7",
+        "Origin": f"http://{ip}",
+    }
+    r = session.post(url, data=payload, headers=headers, timeout=REQUEST_TIMEOUT)
+    if r.status_code != 200:
+        return False, f"Request failed with status code {r.status_code}", "router_error", token
+    try:
+        root = ET.fromstring(r.text)
+        error_str = root.find("IF_ERRORSTR").text
+        error_param = root.find("IF_ERRORPARAM").text
+        if error_str == "SUCC" or not error_str:
+            return True, None, None, token
+        if error_str == "SessionTimeout":
+            return False, "SessionTimeout", "session_timeout", token
+        return False, f"Request failed: {error_str} (param: {error_param})", "router_error", token
+    except Exception as e:
+        return False, f"Failed to parse response XML: {e}", "router_error", token
+
+
+def _apply_wan_state_checked(session, ip, token, enable, quiet=False):
+    """Same as :func:`_apply_wan_state` but converts router/network errors to result tuples."""
+    try:
+        return _apply_wan_state(session, ip, token, enable)
+    except ZTERouterError as e:
+        if not quiet:
+            print(f"[-] {e}", file=sys.stderr)
+        return False, str(e), _classify_login_error(e), token
+    except requests.RequestException as e:
+        if not quiet:
+            print(f"[-] {e}", file=sys.stderr)
+        return False, str(e), "network", token
+
+
 def _toggle_wan_result(ip, username, password, enable=True, quiet=False):
     """Enable/disable WAN and return ``(ok, error_message, error_kind)``.
 
@@ -164,39 +230,10 @@ def _toggle_wan_result(ip, username, password, enable=True, quiet=False):
     ``"router_error"`` or ``None``.
     """
     action_str = "Enabling" if enable else "Disabling"
-    enable_val = "1" if enable else "0"
     if not quiet:
         print(f"[*] Logging in to {ip}...")
     try:
         session, token = login(ip, username, password)
-
-        # Load menuView and extract the view-specific session token (mandatory to avoid session timeout/CSRF errors!)
-        url_view = f"http://{ip}/?_type=menuView&_tag=ethWanConfig&Menu3Location=0&_sessionTOKEN={token}"
-        r_view = session.get(url_view, headers={"X-Requested-With": "XMLHttpRequest"}, timeout=REQUEST_TIMEOUT)
-
-        # Parse the new token from the view HTML response
-        m_view_token = re.search(r"_sessionTmpToken\s*=\s*\"([^\"]*)\"", r_view.text)
-        if m_view_token:
-            token = decode_hex_string(m_view_token.group(1))
-
-        if not quiet:
-            print(f"[*] Sending {action_str} request to WAN connection...")
-
-        # Build payload
-        payload = f"IF_ACTION=Apply&Enable={enable_val}&_InstID=IGD.WD1.WCD1.WCPPP1&mode=route&linkMode=PPP&uplink=2&xdslMode=NULL&wantype=pppoe&_sessionTOKEN={token}"
-        check_header = sign_data(payload)
-
-        url = f"http://{ip}/?_type=menuData&_tag=wan_internet_lua.lua&TypeUplink=2&pageType=0&_sessionTOKEN={token}"
-        headers = {
-            "Check": check_header,
-            "X-Requested-With": "XMLHttpRequest",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Accept": "application/xml, text/xml, */*; q=0.01",
-            "Accept-Language": "tr-TR,tr;q=0.7",
-            "Origin": f"http://{ip}"
-        }
-
-        r = session.post(url, data=payload, headers=headers, timeout=REQUEST_TIMEOUT)
     except ZTERouterError as e:
         if not quiet:
             print(f"[-] {e}", file=sys.stderr)
@@ -206,34 +243,21 @@ def _toggle_wan_result(ip, username, password, enable=True, quiet=False):
             print(f"[-] {e}", file=sys.stderr)
         return False, str(e), "network"
 
-    if r.status_code != 200:
-        message = f"Request failed with status code {r.status_code}"
-        if not quiet:
-            print(f"[-] {message}", file=sys.stderr)
-        return False, message, "router_error"
+    if not quiet:
+        print(f"[*] Sending {action_str} request to WAN connection...")
 
-    try:
-        root = ET.fromstring(r.text)
-        error_str = root.find("IF_ERRORSTR").text
-        error_param = root.find("IF_ERRORPARAM").text
-
-        if error_str == "SUCC" or not error_str:
-            if not quiet:
-                print(f"[+] WAN connection successfully {'enabled' if enable else 'disabled'}.")
-            return True, None, None
-        elif error_str == "SessionTimeout":
-            if not quiet:
-                print("[-] Request failed: SessionTimeout (Make sure you close all other active router admin browser tabs/scripts first).", file=sys.stderr)
-            return False, "SessionTimeout", "session_timeout"
-        else:
-            message = f"Request failed: {error_str} (param: {error_param})"
-            if not quiet:
-                print(f"[-] {message}", file=sys.stderr)
-            return False, message, "router_error"
-    except Exception as e:
+    ok, message, kind, _token = _apply_wan_state_checked(session, ip, token, enable, quiet=quiet)
+    if ok:
         if not quiet:
-            print(f"[-] Failed to parse response XML: {e}", file=sys.stderr)
-        return False, f"Failed to parse response XML: {e}", "router_error"
+            print(f"[+] WAN connection successfully {'enabled' if enable else 'disabled'}.")
+        return True, None, None
+    if kind == "session_timeout":
+        if not quiet:
+            print("[-] Request failed: SessionTimeout (Make sure you close all other active router admin browser tabs/scripts first).", file=sys.stderr)
+        return False, "SessionTimeout", "session_timeout"
+    if not quiet and message:
+        print(f"[-] {message}", file=sys.stderr)
+    return False, message, kind or "router_error"
 
 
 def toggle_wan(ip, username, password, enable=True, quiet=False):
@@ -307,51 +331,67 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import socket
 
+def _is_ipv4(value):
+    try:
+        ipaddress.IPv4Address(str(value).strip())
+        return True
+    except ValueError:
+        return False
+
+
 def get_public_ip(quiet=False):
-    """Fetches public IP address with fallback providers."""
+    """Fetches the public IPv4 address with fallback providers (IPv4-only endpoints)."""
     try:
         r = requests.get('https://api.ipify.org?format=json', timeout=5)
         if r.status_code == 200:
-            ip = r.json().get('ip')
-            if ip:
-                return ip.strip()
+            ip = str(r.json().get('ip') or '').strip()
+            if _is_ipv4(ip):
+                return ip
     except Exception:
         pass
 
-    for url in ('https://icanhazip.com', 'https://ifconfig.me/ip'):
+    for url in ('https://ipv4.icanhazip.com', 'https://ipv4.ident.me'):
         try:
             r = requests.get(url, timeout=5)
             if r.status_code == 200:
                 ip = r.text.strip()
-                if ip:
+                if _is_ipv4(ip):
                     return ip
         except Exception:
             pass
     return None
 
+
+def _check_internet_once(hosts=INTERNET_CHECK_HOSTS, timeout=1.5):
+    """Single connectivity probe across the configured probe endpoints."""
+    for host, port in hosts:
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def check_internet_connectivity(host="8.8.8.8", port=53, retries=5, delay=2, quiet=False):
-    """Checks internet connectivity by attempting a TCP connection to Google DNS."""
+    """Checks internet connectivity by attempting a TCP connection to the given host."""
     for i in range(retries):
         if not quiet:
             print(f"[*] Checking internet connectivity (Attempt {i+1}/{retries})...")
-        try:
-            socket.setdefaulttimeout(3)
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.connect((host, port))
+        if _check_internet_once(hosts=((host, port),), timeout=3):
             if not quiet:
                 print("[+] Internet connectivity verified.")
             return True
-        except OSError:
-            pass
         time.sleep(delay)
     if not quiet:
         print("[-] Internet connectivity check failed.")
     return False
 
+
 def reconnect_wan(ip, username, password, delay, quiet=False):
     if not quiet:
         print("[*] Starting WAN reconnect sequence (IP renewal)...")
-        
+
     old_ip = get_public_ip(quiet)
     if not quiet:
         if old_ip:
@@ -359,8 +399,29 @@ def reconnect_wan(ip, username, password, delay, quiet=False):
         else:
             print("[-] Could not retrieve current Public IP.")
 
-    success_disable, disable_error, disable_kind = _toggle_wan_result(
-        ip, username, password, enable=False, quiet=quiet
+    try:
+        session, token = login(ip, username, password)
+    except ZTERouterError as e:
+        if not quiet:
+            print(f"[-] {e}", file=sys.stderr)
+        return {
+            "success": False,
+            "error": "Failed to disable WAN",
+            "error_kind": _classify_login_error(e),
+        }
+    except requests.RequestException as e:
+        if not quiet:
+            print(f"[-] {e}", file=sys.stderr)
+        return {
+            "success": False,
+            "error": "Failed to disable WAN",
+            "error_kind": "network",
+        }
+
+    if not quiet:
+        print("[*] Sending Disabling request to WAN connection...")
+    success_disable, disable_error, disable_kind, token = _apply_wan_state_checked(
+        session, ip, token, False, quiet=quiet
     )
     if not success_disable:
         if not quiet:
@@ -370,14 +431,27 @@ def reconnect_wan(ip, username, password, delay, quiet=False):
             "error": "Failed to disable WAN",
             "error_kind": disable_kind or "router_error",
         }
-
     if not quiet:
+        print("[+] WAN connection successfully disabled.")
         print(f"[*] Waiting {delay} seconds for connection to tear down...")
     time.sleep(delay)
 
-    success_enable, enable_error, enable_kind = _toggle_wan_result(
-        ip, username, password, enable=True, quiet=quiet
+    if not quiet:
+        print("[*] Sending Enabling request to WAN connection...")
+    success_enable, enable_error, enable_kind, token = _apply_wan_state_checked(
+        session, ip, token, True, quiet=quiet
     )
+    if not success_enable and enable_kind == "session_timeout":
+        # Session may have expired while the WAN was down; re-login once and retry enable.
+        try:
+            session, token = login(ip, username, password)
+            success_enable, enable_error, enable_kind, token = _apply_wan_state_checked(
+                session, ip, token, True, quiet=quiet
+            )
+        except ZTERouterError as e:
+            success_enable, enable_error, enable_kind = False, str(e), _classify_login_error(e)
+        except requests.RequestException as e:
+            success_enable, enable_error, enable_kind = False, str(e), "network"
     if not success_enable:
         if not quiet:
             print("[-] Enabling WAN failed.", file=sys.stderr)
@@ -386,14 +460,20 @@ def reconnect_wan(ip, username, password, delay, quiet=False):
             "error": "Failed to enable WAN",
             "error_kind": enable_kind or "router_error",
         }
-
     if not quiet:
-        print("[*] Waiting 5 seconds for router to establish connection...")
-    time.sleep(5)
-    
-    connected = check_internet_connectivity(quiet=quiet)
-    new_ip = get_public_ip(quiet)
-    
+        print("[+] WAN connection successfully enabled.")
+        print("[*] Waiting for router to establish connection...")
+
+    connected = False
+    new_ip = None
+    for attempt in range(CONNECT_POLL_ATTEMPTS):
+        connected = _check_internet_once()
+        new_ip = get_public_ip(quiet=True)
+        if connected and new_ip:
+            break
+        if attempt < CONNECT_POLL_ATTEMPTS - 1:
+            time.sleep(CONNECT_POLL_INTERVAL)
+
     if not quiet:
         if new_ip:
             print(f"[*] New Public IP: {new_ip}")
@@ -403,7 +483,7 @@ def reconnect_wan(ip, username, password, delay, quiet=False):
                 print("[-] IP address did NOT change.")
         else:
             print("[-] Could not retrieve new Public IP.")
-            
+
     return {
         "success": True,
         "old_ip": old_ip,

@@ -39,6 +39,7 @@ python zte_wan_control.py --help
 - **İnterneti Aç / Kapat**: Modem WAN bağlantısını menüden açıp kapatır.
 - **Yerel API Sunucusu**: Yerel HTTP API sunucusunu (`127.0.0.1:<port>`) arka planda açıp kapatır.
 - **OpenCode Limit İzleyici (<durum>)**: OpenCode limit izleyiciyi tepsi menüsünden açıp kapatır; etiket anlık durumu gösterir (`İzliyor`, `Yenileniyor`, `Beklemede`, `Log Yedek`, `Hata`, `Kapalı`). Kontrol paneli de izleyici durumunu gösterir ve `İzleyiciyi Aç/Kapat` düğmesini içerir.
+- **Kalan süre, IP geçmişi ve kayıtlar**: kontrol paneli ve tepsi menüsü bir sonraki zamanlanmış yenilemeye kalan süreyi gösterir (`Sonraki otomatik yenileme: ...`); panel geçmiş genel IPv4 adreslerini (zaman damgasıyla, tekilleştirilmiş ve `%APPDATA%\ZTEWanControl\ip_history.json` dosyasında kalıcı) listeler; `Kayıtları Göster` düğmesi tüm IP geçmişini ve en son izleyici olay kayıtlarını (`opencode_watcher.log`) gösteren pencereyi açar.
 - **Ayarlar...**: Modem IP, kullanıcı adı, şifre, bekleme süresi, API portu, başlangıç ayarları, OpenCode izleyici ayarları (`OpenCode Limit İzleyiciyi Başlat` onay kutusu, isteğe bağlı DB/log yolları, bekleme süresi, en fazla deneme, yoklama aralığı, yeniden deneme gecikmesi) ve zamanlanmış IP yenileme ayarlarını (`Saatlik Otomatik IP Yenilemeyi Etkinleştir` onay kutusu, dakika cinsinden aralık) kaydeder (`%APPDATA%\ZTEWanControl\config.json`).
 - **Windows ile Başlat**: Yönetici izni gerektirmeden Windows açılışında otomatik çalışmayı açıp kapatır.
 

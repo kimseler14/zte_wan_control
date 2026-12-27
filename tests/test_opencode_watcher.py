@@ -907,6 +907,42 @@ class TestScheduledRenewal(unittest.TestCase):
         self.assertIsNone(watcher.poll_once())
         self.assertEqual(reconnect.calls, 0)
 
+    def test_snapshot_exposes_remaining_time_and_resets_after_renewal(self):
+        clock = FakeClock(1000.0)
+        watcher, _ = make_watcher(
+            self.tmp,
+            clock=clock,
+            interval_renew_enabled=True,
+            interval_renew_minutes=1.0,
+        )
+        snap = watcher.snapshot()
+        self.assertTrue(snap["interval_renew_enabled"])
+        self.assertAlmostEqual(snap["interval_renew_minutes"], 1.0)
+        self.assertAlmostEqual(snap["next_renew_in"], 60.0)
+        self.assertIsNotNone(snap["next_renew_at"])
+
+        clock.advance(15.0)
+        self.assertAlmostEqual(watcher.snapshot()["next_renew_in"], 45.0)
+        watcher.poll_once()  # not due yet: anchor unchanged
+        self.assertAlmostEqual(watcher.snapshot()["next_renew_in"], 45.0)
+
+        clock.advance(45.0)
+        self.assertIsNotNone(watcher.poll_once())
+        self.assertAlmostEqual(watcher.snapshot()["next_renew_in"], 60.0)
+
+    def test_snapshot_reports_disabled_interval(self):
+        clock = FakeClock(1000.0)
+        watcher, _ = make_watcher(
+            self.tmp,
+            clock=clock,
+            interval_renew_enabled=False,
+            interval_renew_minutes=1.0,
+        )
+        snap = watcher.snapshot()
+        self.assertFalse(snap["interval_renew_enabled"])
+        self.assertIsNone(snap["next_renew_in"])
+        self.assertIsNone(snap["next_renew_at"])
+
     def test_limit_event_still_triggers_and_resets_schedule_anchor(self):
         clock = FakeClock(1000.0)
         reconnect = FakeReconnect()

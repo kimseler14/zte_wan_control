@@ -7,10 +7,13 @@ that CLI runs never import ``tkinter``/``PIL``/``pystray``.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
 import sys
+import threading
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -211,6 +214,124 @@ def save_config(cfg: dict) -> None:
             if key not in normalized:
                 normalized[key] = value
     path.write_text(json.dumps(normalized, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Public IP history (persisted beside config.json)
+# ---------------------------------------------------------------------------
+
+IP_HISTORY_LIMIT = 50
+_ip_history_lock = threading.Lock()
+
+
+def get_ip_history_path() -> Path:
+    return get_config_path().parent / "ip_history.json"
+
+
+def _valid_ipv4(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return str(ipaddress.IPv4Address(text))
+    except ValueError:
+        return None
+
+
+def _normalize_history_entry(entry) -> dict | None:
+    if not isinstance(entry, dict):
+        return None
+    ip = _valid_ipv4(entry.get("ip"))
+    if not ip:
+        return None
+    first_seen = entry.get("first_seen")
+    last_seen = entry.get("last_seen")
+    source = entry.get("last_source")
+    return {
+        "ip": ip,
+        "first_seen": first_seen if isinstance(first_seen, str) else "",
+        "last_seen": last_seen if isinstance(last_seen, str) else "",
+        "count": _parse_int(entry.get("count"), 1, minimum=1),
+        "last_source": source if isinstance(source, str) else "",
+    }
+
+
+def load_ip_history() -> list[dict]:
+    """Load the stored public IPv4 history (newest first); never raises."""
+    path = get_ip_history_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    history = []
+    for item in raw[:IP_HISTORY_LIMIT]:
+        normalized = _normalize_history_entry(item)
+        if normalized is not None:
+            history.append(normalized)
+    return history
+
+
+def record_ip_history(
+    ip,
+    *,
+    source: str = "",
+    when: float | None = None,
+    limit: int = IP_HISTORY_LIMIT,
+) -> list[dict]:
+    """Record an observed public IPv4 address, deduplicating and capping the list."""
+    valid = _valid_ipv4(ip)
+    if not valid:
+        return load_ip_history()
+    try:
+        ts = time.time() if when is None else float(when)
+    except (TypeError, ValueError):
+        ts = time.time()
+    stamp = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+    with _ip_history_lock:
+        history = load_ip_history()
+        existing = None
+        rest: list[dict] = []
+        for entry in history:
+            if entry.get("ip") == valid and existing is None:
+                existing = entry
+            else:
+                rest.append(entry)
+        if existing is not None:
+            entry = {
+                "ip": valid,
+                "first_seen": existing.get("first_seen") or stamp,
+                "last_seen": stamp,
+                "count": int(existing.get("count", 1)) + 1,
+                "last_source": str(source or existing.get("last_source") or ""),
+            }
+        else:
+            entry = {
+                "ip": valid,
+                "first_seen": stamp,
+                "last_seen": stamp,
+                "count": 1,
+                "last_source": str(source or ""),
+            }
+        try:
+            cap = max(1, int(limit))
+        except (TypeError, ValueError):
+            cap = IP_HISTORY_LIMIT
+        new_history = ([entry] + rest)[:cap]
+        try:
+            path = get_ip_history_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(new_history, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        return new_history
 
 
 def log_error(context: str, secrets=()) -> None:

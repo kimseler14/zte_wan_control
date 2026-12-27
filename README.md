@@ -39,6 +39,7 @@ Double-clicking `ZTEWanControl.exe` (or running `python zte_wan_control.py` with
 - **İnterneti Aç / Kapat**: Enable or disable WAN directly from the tray menu.
 - **Yerel API Sunucusu**: Toggle the local HTTP API server (`127.0.0.1:<port>`) on/off.
 - **OpenCode Limit İzleyici (<durum>)**: Start/stop the in-process OpenCode limit watcher from the tray menu; the label shows the live state (`İzliyor`, `Yenileniyor`, `Beklemede`, `Log Yedek`, `Hata`, `Kapalı`). The control panel also shows the watcher status and has an `İzleyiciyi Aç/Kapat` button.
+- **Remaining time, IP history & logs**: the control panel and tray menu show the remaining time until the next scheduled renewal (`Sonraki otomatik yenileme: ...`); the panel lists past public IPv4 addresses (with time, deduplicated, persisted in `%APPDATA%\ZTEWanControl\ip_history.json`), and `Kayıtları Göster` opens a window with the full IP history plus the most recent watcher event log (`opencode_watcher.log`).
 - **Ayarlar...**: Configure router IP, username, password, reconnect delay, API port, startup options, the OpenCode watcher (checkbox `OpenCode Limit İzleyiciyi Başlat`, optional DB/log paths, cooldown, max retries, poll interval, retry delay), and scheduled IP renewal (checkbox `Saatlik Otomatik IP Yenilemeyi Etkinleştir`, interval in minutes; persisted in `%APPDATA%\ZTEWanControl\config.json`).
 - **Windows ile Başlat**: Toggle automatic startup with Windows (current user, no admin rights required).
 

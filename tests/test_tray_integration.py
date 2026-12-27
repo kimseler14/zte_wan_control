@@ -134,6 +134,16 @@ class FakeWidget:
     def protocol(self, name, handler):
         self.protocol_handler = (name, handler)
 
+    def insert(self, index, text):
+        self.inserted = getattr(self, "inserted", [])
+        self.inserted.append((index, text))
+
+    def delete(self, start, end):
+        pass
+
+    def see(self, index):
+        pass
+
     def attributes(self, *a, **k):
         pass
 
@@ -188,6 +198,8 @@ FakeTk = types.SimpleNamespace(
     BooleanVar=FakeBoolVar,
     Toplevel=FakeWidget,
     Tk=FakeWidget,
+    Listbox=FakeWidget,
+    Text=FakeWidget,
 )
 FakeTtk = types.SimpleNamespace(
     Frame=FakeWidget,
@@ -458,6 +470,168 @@ class TestControlPanel(TrayTestCase):
         messages = [m for _t, m in controller.icon.notifications]
         self.assertIn("OpenCode limit izleyici başlatıldı.", messages)
         self.assertIn("OpenCode limit izleyici durduruldu.", messages)
+
+
+# ---------------------------------------------------------------------------
+# Remaining time, IP history and log window
+# ---------------------------------------------------------------------------
+
+class TestRemainingTimeHistoryAndLogs(TrayTestCase):
+    def _build_panel(self, controller):
+        with mock.patch.object(tray_app, "tk", FakeTk), mock.patch.object(tray_app, "ttk", FakeTtk):
+            controller._build_control_panel()
+        return list(walk_widgets(controller.root))
+
+    def _snapshot(self, **overrides):
+        snap = {
+            "state": "watching",
+            "running": True,
+            "last_event": None,
+            "last_result": None,
+            "last_renew_time": None,
+            "events_handled": 0,
+            "interval_renew_enabled": True,
+            "interval_renew_minutes": 30.0,
+            "next_renew_in": 65.0,
+            "next_renew_at": None,
+        }
+        snap.update(overrides)
+        return snap
+
+    def test_format_duration_tr(self):
+        self.assertEqual(tray_app.format_duration_tr(0), "0 sn")
+        self.assertEqual(tray_app.format_duration_tr(5), "5 sn")
+        self.assertEqual(tray_app.format_duration_tr(65), "1 dk 05 sn")
+        self.assertEqual(tray_app.format_duration_tr(3600), "1 sa 00 dk")
+        self.assertEqual(tray_app.format_duration_tr(3661), "1 sa 01 dk")
+        self.assertEqual(tray_app.format_duration_tr(-3), "0 sn")
+        self.assertEqual(tray_app.format_duration_tr("x"), "0 sn")
+
+    def test_panel_shows_remaining_time_and_updates(self):
+        watcher = FakeWatcher(state="watching", running=True)
+        controller = make_controller(watcher=watcher, with_root=True)
+        controller._watcher.snapshot = lambda: self._snapshot(next_renew_in=65.0)
+        self._build_panel(controller)
+        self.assertEqual(
+            controller._next_renew_var.get(),
+            "Sonraki otomatik yenileme: 1 dk 05 sn",
+        )
+        controller._watcher.snapshot = lambda: self._snapshot(next_renew_in=5.0)
+        controller._poll_ui()
+        self.assertEqual(
+            controller._next_renew_var.get(),
+            "Sonraki otomatik yenileme: 5 sn",
+        )
+        controller._watcher.snapshot = lambda: self._snapshot(
+            interval_renew_enabled=False, next_renew_in=None
+        )
+        controller._poll_ui()
+        self.assertEqual(
+            controller._next_renew_var.get(),
+            "Sonraki otomatik yenileme: Kapalı",
+        )
+        controller._watcher.snapshot = lambda: self._snapshot(state="renewing")
+        controller._poll_ui()
+        self.assertEqual(
+            controller._next_renew_var.get(),
+            "Sonraki otomatik yenileme: Yenileme sürüyor...",
+        )
+
+        idle = make_controller(with_root=True)
+        self._build_panel(idle)
+        self.assertEqual(
+            idle._next_renew_var.get(),
+            "Sonraki otomatik yenileme: İzleyici kapalı",
+        )
+
+    def test_ip_history_store_dedupes_validates_and_caps(self):
+        self.assertEqual(cs.load_ip_history(), [])
+        cs.record_ip_history("1.1.1.1", source="startup", when=1000.0)
+        cs.record_ip_history("not-an-ip", source="x", when=1001.0)
+        cs.record_ip_history("2001:db8::1", source="x", when=1001.0)
+        cs.record_ip_history("2.2.2.2", source="schedule", when=2000.0)
+        history = cs.load_ip_history()
+        self.assertEqual([e["ip"] for e in history], ["2.2.2.2", "1.1.1.1"])
+        self.assertEqual(history[0]["first_seen"], history[0]["last_seen"])
+
+        cs.record_ip_history("1.1.1.1", source="manual", when=3000.0)
+        history = cs.load_ip_history()
+        self.assertEqual([e["ip"] for e in history], ["1.1.1.1", "2.2.2.2"])
+        self.assertEqual(history[0]["count"], 2)
+        self.assertEqual(history[0]["last_source"], "manual")
+        self.assertNotEqual(history[0]["first_seen"], history[0]["last_seen"])
+
+        for i in range(1, 61):
+            cs.record_ip_history(f"10.0.0.{i}", source="bulk", when=4000.0 + i)
+        capped = cs.load_ip_history()
+        self.assertEqual(len(capped), cs.IP_HISTORY_LIMIT)
+        self.assertEqual(capped[0]["ip"], "10.0.0.60")
+
+    def test_panel_lists_past_ips_and_watcher_event_records_new_ip(self):
+        cs.record_ip_history("1.1.1.1", source="startup", when=1000.0)
+        cs.record_ip_history("2.2.2.2", source="schedule", when=2000.0)
+        controller = make_controller(with_root=True)
+        self._build_panel(controller)
+        inserted = [text for _idx, text in controller._history_list.inserted]
+        self.assertTrue(inserted)
+        self.assertIn("2.2.2.2", inserted[0])
+
+        controller._refresh_ui = lambda state=None: None
+        controller._on_watcher_event(
+            {
+                "status": "processed",
+                "outcome": "renewed_changed",
+                "attempts": 1,
+                "old_ip": "2.2.2.2",
+                "new_ip": "3.3.3.3",
+                "ip_changed": True,
+                "internet_connected": True,
+                "error_kind": None,
+                "error": "",
+                "event": {"source": "schedule", "event_id": "schedule:1"},
+            }
+        )
+        latest = cs.load_ip_history()
+        self.assertEqual(latest[0]["ip"], "3.3.3.3")
+        self.assertEqual(latest[0]["last_source"], "schedule")
+        before = len(controller._history_list.inserted)
+        controller._poll_ui()
+        new_entries = [text for _idx, text in controller._history_list.inserted[before:]]
+        self.assertTrue(new_entries)
+        self.assertIn("3.3.3.3", new_entries[0])
+
+    def test_log_window_shows_history_and_recent_logs(self):
+        log_path = self.tmp / "opencode_watcher.log"
+        log_path.write_text(
+            "[2026-12-27 05:00:00] status=processed outcome=renewed_changed "
+            "source=schedule old_ip=1.1.1.1 new_ip=2.2.2.2\n"
+            f"[2026-12-27 05:01:00] error=bad password={SENTINEL}\n",
+            encoding="utf-8",
+        )
+        cs.record_ip_history("2.2.2.2", source="schedule", when=1000.0)
+        controller = make_controller(with_root=True)
+        with mock.patch.object(tray_app, "tk", FakeTk), \
+                mock.patch.object(tray_app, "ttk", FakeTtk), \
+                mock.patch.object(ow, "get_watcher_log_path", return_value=log_path):
+            controller._open_log_window()
+        self.assertIsNotNone(controller._log_win)
+        self.assertIsNotNone(controller._log_text)
+        content = "\n".join(text for _idx, text in controller._log_text.inserted)
+        self.assertIn("GEÇMİŞ IP ADRESLERİ", content)
+        self.assertIn("2.2.2.2", content)
+        self.assertIn("status=processed outcome=renewed_changed", content)
+        self.assertNotIn(SENTINEL, content)
+        self.assertIn("***", content)
+
+    def test_clear_ip_history_removes_file_and_updates_list(self):
+        cs.record_ip_history("1.1.1.1", source="startup", when=1000.0)
+        controller = make_controller(with_root=True)
+        self._build_panel(controller)
+        self.assertTrue(cs.get_ip_history_path().exists())
+        controller.on_clear_ip_history()
+        self.assertFalse(cs.get_ip_history_path().exists())
+        self.assertEqual(cs.load_ip_history(), [])
+        self.assertIn("Henüz kayıt yok", controller._history_list.inserted[-1][1])
 
 
 # ---------------------------------------------------------------------------

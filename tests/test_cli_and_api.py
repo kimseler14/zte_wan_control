@@ -307,20 +307,31 @@ class TestToggleClassification(unittest.TestCase):
 
 
 class TestReconnectWan(unittest.TestCase):
-    def _run_reconnect(self, toggle_results, ips=("1.1.1.1", "2.2.2.2"), connected=True):
-        calls = iter(toggle_results)
-
-        def fake_toggle(ip, user, password, enable=True, quiet=False):
-            return next(calls)
-
-        with mock.patch.object(zwc, "_toggle_wan_result", side_effect=fake_toggle), \
+    def _run_reconnect(
+        self,
+        apply_results,
+        ips=("1.1.1.1", "2.2.2.2"),
+        connected=True,
+        login_side_effect=None,
+    ):
+        calls = iter(apply_results)
+        login_mock = mock.MagicMock(
+            side_effect=login_side_effect
+            if login_side_effect is not None
+            else lambda *a: (FakeSession(), "tok")
+        )
+        with mock.patch.object(zwc, "_apply_wan_state", side_effect=lambda *a: next(calls)), \
+                mock.patch.object(zwc, "login", login_mock), \
                 mock.patch.object(zwc, "get_public_ip", side_effect=list(ips)), \
-                mock.patch.object(zwc, "check_internet_connectivity", return_value=connected), \
+                mock.patch.object(zwc, "_check_internet_once", return_value=connected), \
                 mock.patch.object(zwc.time, "sleep", return_value=None):
-            return zwc.reconnect_wan("192.168.100.1", "u", SENTINEL, 0.0, quiet=True)
+            res = zwc.reconnect_wan("192.168.100.1", "u", SENTINEL, 0.0, quiet=True)
+        return res, login_mock
 
     def test_success_preserves_all_keys(self):
-        res = self._run_reconnect([(True, None, None), (True, None, None)])
+        res, login_mock = self._run_reconnect(
+            [(True, None, None, "tok"), (True, None, None, "tok")]
+        )
         for key in ("success", "old_ip", "new_ip", "ip_changed", "internet_connected", "error_kind"):
             self.assertIn(key, res)
         self.assertTrue(res["success"])
@@ -329,27 +340,117 @@ class TestReconnectWan(unittest.TestCase):
         self.assertTrue(res["ip_changed"])
         self.assertTrue(res["internet_connected"])
         self.assertIsNone(res["error_kind"])
+        self.assertEqual(login_mock.call_count, 1)
 
     def test_disable_failure_reports_kind(self):
-        res = self._run_reconnect([(False, "SessionTimeout", "session_timeout")])
+        res, _ = self._run_reconnect([(False, "SessionTimeout", "session_timeout", "tok")])
         self.assertFalse(res["success"])
         self.assertEqual(res["error"], "Failed to disable WAN")
         self.assertEqual(res["error_kind"], "session_timeout")
 
+    def test_login_failure_reports_kind(self):
+        def raise_auth(*a):
+            raise zwc.ZTERouterError("Login failed: Invalid username or password.")
+        res, _ = self._run_reconnect([], login_side_effect=raise_auth)
+        self.assertFalse(res["success"])
+        self.assertEqual(res["error"], "Failed to disable WAN")
+        self.assertEqual(res["error_kind"], "auth")
+
     def test_enable_failure_reports_kind(self):
-        res = self._run_reconnect([(True, None, None), (False, "net", "network")])
+        res, _ = self._run_reconnect(
+            [(True, None, None, "tok"), (False, "net", "network", "tok")]
+        )
         self.assertFalse(res["success"])
         self.assertEqual(res["error"], "Failed to enable WAN")
         self.assertEqual(res["error_kind"], "network")
 
+    def test_enable_session_timeout_relogins_and_retries(self):
+        res, login_mock = self._run_reconnect(
+            [
+                (True, None, None, "tok"),
+                (False, "SessionTimeout", "session_timeout", "tok"),
+                (True, None, None, "tok"),
+            ]
+        )
+        self.assertTrue(res["success"])
+        self.assertEqual(login_mock.call_count, 2)
+
     def test_unchanged_ip(self):
-        res = self._run_reconnect(
-            [(True, None, None), (True, None, None)],
+        res, _ = self._run_reconnect(
+            [(True, None, None, "tok"), (True, None, None, "tok")],
             ips=("1.1.1.1", "1.1.1.1"),
         )
         self.assertTrue(res["success"])
         self.assertFalse(res["ip_changed"])
         self.assertIsNone(res["error_kind"])
+
+    def test_polls_until_connected_and_ip_available(self):
+        with mock.patch.object(zwc, "CONNECT_POLL_ATTEMPTS", 4), \
+                mock.patch.object(zwc, "_apply_wan_state", side_effect=[
+                    (True, None, None, "tok"), (True, None, None, "tok")
+                ]), \
+                mock.patch.object(zwc, "login", return_value=(FakeSession(), "tok")), \
+                mock.patch.object(zwc, "get_public_ip", side_effect=["1.1.1.1", None, None, "2.2.2.2"]), \
+                mock.patch.object(zwc, "_check_internet_once", side_effect=[False, False, True]), \
+                mock.patch.object(zwc.time, "sleep") as sleep_mock:
+            res = zwc.reconnect_wan("192.168.100.1", "u", SENTINEL, 0.0, quiet=True)
+        self.assertTrue(res["success"])
+        self.assertTrue(res["internet_connected"])
+        self.assertEqual(res["new_ip"], "2.2.2.2")
+        self.assertEqual(res["ip_changed"], True)
+        self.assertEqual(
+            sleep_mock.call_args_list,
+            [mock.call(0.0), mock.call(zwc.CONNECT_POLL_INTERVAL), mock.call(zwc.CONNECT_POLL_INTERVAL)],
+        )
+
+    def test_no_internet_after_polling(self):
+        with mock.patch.object(zwc, "CONNECT_POLL_ATTEMPTS", 3), \
+                mock.patch.object(zwc, "_apply_wan_state", side_effect=[
+                    (True, None, None, "tok"), (True, None, None, "tok")
+                ]), \
+                mock.patch.object(zwc, "login", return_value=(FakeSession(), "tok")), \
+                mock.patch.object(zwc, "get_public_ip", side_effect=["1.1.1.1", "1.1.1.1", "1.1.1.1", "1.1.1.1"]), \
+                mock.patch.object(zwc, "_check_internet_once", return_value=False), \
+                mock.patch.object(zwc.time, "sleep"):
+            res = zwc.reconnect_wan("192.168.100.1", "u", SENTINEL, 0.0, quiet=True)
+        self.assertTrue(res["success"])
+        self.assertFalse(res["internet_connected"])
+
+
+class FakeHttpResponse:
+    def __init__(self, status_code=200, text="", json_data=None):
+        self.status_code = status_code
+        self.text = text
+        self._json = json_data
+
+    def json(self):
+        return self._json
+
+
+class TestPublicIp(unittest.TestCase):
+    def test_prefers_ipify_ipv4(self):
+        resp = FakeHttpResponse(200, json_data={"ip": "2.2.2.2"})
+        with mock.patch.object(zwc.requests, "get", return_value=resp) as get:
+            self.assertEqual(zwc.get_public_ip(quiet=True), "2.2.2.2")
+        self.assertEqual(get.call_count, 1)
+
+    def test_ignores_non_ipv4_responses_and_uses_ipv4_fallback(self):
+        responses = [
+            FakeHttpResponse(200, json_data={"ip": "2001:db8::1"}),
+            FakeHttpResponse(200, text="2001:db8::2\n"),
+            FakeHttpResponse(200, text="1.2.3.4\n"),
+        ]
+        with mock.patch.object(zwc.requests, "get", side_effect=responses):
+            self.assertEqual(zwc.get_public_ip(quiet=True), "1.2.3.4")
+
+    def test_returns_none_when_only_ipv6_or_errors(self):
+        responses = [
+            FakeHttpResponse(200, json_data={"ip": "2001:db8::1"}),
+            FakeHttpResponse(200, text="not-an-ip"),
+            zwc.requests.ConnectionError("down"),
+        ]
+        with mock.patch.object(zwc.requests, "get", side_effect=responses):
+            self.assertIsNone(zwc.get_public_ip(quiet=True))
 
 
 # ---------------------------------------------------------------------------

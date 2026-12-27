@@ -8,6 +8,7 @@ import math
 import os
 import sys
 import threading
+from datetime import datetime
 from http.server import HTTPServer
 from pathlib import Path
 import tkinter as tk
@@ -19,9 +20,11 @@ from pystray import MenuItem as Item
 
 from config_store import (
     DEFAULT_CONFIG,
-    get_config_path,
+    get_ip_history_path,
     load_config,
+    load_ip_history,
     log_error,
+    record_ip_history,
     sanitize_log_text,
     save_config,
     watcher_config_from_config,
@@ -62,6 +65,77 @@ _WATCHER_STATE_LABELS = {
     "fallback_log": "Log Yedek",
     "error": "Hata",
 }
+
+
+def format_duration_tr(seconds: float) -> str:
+    """Format a remaining-time duration in Turkish (e.g. '27 dk 15 sn')."""
+    try:
+        total = int(math.ceil(float(seconds)))
+    except (TypeError, ValueError):
+        return "0 sn"
+    if total < 0:
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours} sa {minutes:02d} dk"
+    if minutes:
+        return f"{minutes} dk {secs:02d} sn"
+    return f"{secs} sn"
+
+
+def format_history_line(entry: dict) -> str:
+    """Compact one-line IP history entry for the control panel list."""
+    if not isinstance(entry, dict):
+        return ""
+    ip = str(entry.get("ip") or "")
+    raw_stamp = str(entry.get("last_seen") or entry.get("first_seen") or "")
+    stamp = raw_stamp
+    if raw_stamp:
+        try:
+            stamp = datetime.strptime(raw_stamp, "%Y-%m-%d %H:%M:%S").strftime("%d.%m %H:%M")
+        except ValueError:
+            stamp = raw_stamp
+    if stamp:
+        return f"{stamp}  {ip}"
+    return ip
+
+
+def format_history_detail(entry: dict) -> str:
+    """Detailed one-line IP history entry for the log/history window."""
+    if not isinstance(entry, dict):
+        return ""
+    ip = str(entry.get("ip") or "")
+    first_seen = str(entry.get("first_seen") or "-")
+    last_seen = str(entry.get("last_seen") or "-")
+    try:
+        count = int(entry.get("count") or 1)
+    except (TypeError, ValueError):
+        count = 1
+    source = str(entry.get("last_source") or "-")
+    return f"{ip}  |  ilk: {first_seen}  |  son: {last_seen}  |  {count} kez  |  {source}"
+
+
+def read_recent_watcher_log(limit: int = 50) -> list[str]:
+    """Return the most recent non-empty lines from the watcher event log."""
+    try:
+        import opencode_watcher as _ow
+
+        path = Path(_ow.get_watcher_log_path())
+        if not path.exists():
+            return []
+        lines = [
+            line.rstrip("\r\n")
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        try:
+            count = max(1, int(limit))
+        except (TypeError, ValueError):
+            count = 50
+        return lines[-count:]
+    except Exception:
+        return []
 
 
 def enable_dpi_awareness() -> None:
@@ -322,6 +396,10 @@ class TrayController:
         self._api_thread: threading.Thread | None = None
         self._api_lock = threading.Lock()
         self._settings_win: tk.Toplevel | None = None
+        self._log_win: tk.Toplevel | None = None
+        self._log_text = None
+        self._history_list = None
+        self._history_signature = None
         self._watcher: OpenCodeLimitWatcher | None = None
         self._watcher_lock = threading.Lock()
         self._watcher_mutex_held = False
@@ -365,6 +443,7 @@ class TrayController:
         self._watcher_var = tk.StringVar(
             value=f"OpenCode İzleyici: {self._watcher_state_label()}"
         )
+        self._next_renew_var = tk.StringVar(value=self._next_renew_text())
 
         ttk.Label(frame, text=APP_NAME, font=("Segoe UI", 12, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 8)
@@ -381,35 +460,56 @@ class TrayController:
         ttk.Label(frame, textvariable=self._watcher_var, font=("Segoe UI", 10)).grid(
             row=4, column=0, columnspan=2, sticky="w", pady=(0, 2)
         )
+        ttk.Label(frame, textvariable=self._next_renew_var, font=("Segoe UI", 10)).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(0, 2)
+        )
 
         self._watcher_btn = ttk.Button(
             frame,
             text=self._watcher_button_text(),
             command=self.on_toggle_opencode_watcher,
         )
-        self._watcher_btn.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        self._watcher_btn.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 10))
 
         self._reconnect_btn = ttk.Button(
             frame,
             text="IP Değiştir (Yeniden Bağlan)",
             command=self.on_reconnect,
         )
-        self._reconnect_btn.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 8), ipady=4)
+        self._reconnect_btn.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 8), ipady=4)
 
         row_btns1 = ttk.Frame(frame)
-        row_btns1.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        row_btns1.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Button(row_btns1, text="IP Kopyala", command=self.on_copy_ip, width=16).pack(side="left", padx=(0, 6))
         ttk.Button(row_btns1, text="Yenile", command=self.on_refresh, width=16).pack(side="left")
 
         row_btns2 = ttk.Frame(frame)
-        row_btns2.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        row_btns2.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         ttk.Button(row_btns2, text="İnterneti Aç", command=self.on_enable, width=16).pack(side="left", padx=(0, 6))
         ttk.Button(row_btns2, text="İnterneti Kapat", command=self.on_disable, width=16).pack(side="left")
 
         row_btns3 = ttk.Frame(frame)
-        row_btns3.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        row_btns3.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Button(row_btns3, text="Ayarlar...", command=self.on_open_settings, width=16).pack(side="left", padx=(0, 6))
         ttk.Button(row_btns3, text="Tepsiye Gizle", command=self.hide_panel, width=16).pack(side="left")
+
+        row_btns4 = ttk.Frame(frame)
+        row_btns4.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        ttk.Button(row_btns4, text="Kayıtları Göster", command=self.on_show_logs, width=16).pack(side="left", padx=(0, 6))
+
+        ttk.Label(frame, text="Geçmiş IP Adresleri:", font=("Segoe UI", 9, "bold")).grid(
+            row=12, column=0, columnspan=2, sticky="w", pady=(0, 2)
+        )
+        self._history_list = tk.Listbox(
+            frame,
+            height=5,
+            width=44,
+            font=("Consolas", 9),
+            activestyle="none",
+            exportselection=False,
+        )
+        self._history_list.grid(row=13, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self._refresh_history_list(force=True)
 
         ttk.Label(
             frame,
@@ -417,7 +517,7 @@ class TrayController:
             font=("Segoe UI", 8),
             foreground="#666666",
             wraplength=260,
-        ).grid(row=10, column=0, columnspan=2, sticky="w")
+        ).grid(row=14, column=0, columnspan=2, sticky="w")
 
         self.root.update_idletasks()
         w = self.root.winfo_width()
@@ -441,6 +541,10 @@ class TrayController:
             watcher_var = getattr(self, "_watcher_var", None)
             if watcher_var is not None:
                 watcher_var.set(f"OpenCode İzleyici: {self._watcher_state_label()}")
+            next_var = getattr(self, "_next_renew_var", None)
+            if next_var is not None:
+                next_var.set(self._next_renew_text())
+            self._refresh_history_list()
             watcher_btn = getattr(self, "_watcher_btn", None)
             if watcher_btn is not None:
                 watcher_btn.configure(text=self._watcher_button_text())
@@ -479,8 +583,11 @@ class TrayController:
         if self.busy:
             tip = f"{APP_NAME} - İşlem yapılıyor..."
         else:
-            tip = f"{APP_NAME} | IP: {self.public_ip} | WAN: {status_tr}"
-        return tip[:120]
+            tip = (
+                f"{APP_NAME} | IP: {self.public_ip} | WAN: {status_tr}"
+                f" | {self._next_renew_short_text()}"
+            )
+        return tip[:127]
 
     def _refresh_ui(self, state: str | None = None) -> None:
         try:
@@ -504,8 +611,10 @@ class TrayController:
         return pystray.Menu(
             Item(lambda item: f"IP: {self.public_ip}", None, enabled=False),
             Item(lambda item: f"WAN Durumu: {self._translate_wan_status(self.wan_status)}", None, enabled=False),
+            Item(lambda item: self._next_renew_text(), None, enabled=False),
             pystray.Menu.SEPARATOR,
             Item("Kontrol Panelini Aç", self.on_open_panel),
+            Item("Kayıtları Göster", self.on_show_logs),
             Item("IP Değiştir (Yeniden Bağlan)", self.on_reconnect, default=True),
             Item("Güncel IP'yi Kopyala", self.on_copy_ip),
             Item("Durumu ve IP'yi Yenile", self.on_refresh),
@@ -567,6 +676,7 @@ class TrayController:
                 new_ip = res.get("new_ip")
                 if new_ip:
                     self.public_ip = new_ip
+                    self._remember_ip(new_ip, "manual")
                 self.wan_status = "Enabled" if res.get("internet_connected") else "Unknown"
                 self._refresh_ui("ready" if res.get("internet_connected") else "error")
                 if new_ip and old_ip != new_ip:
@@ -598,6 +708,7 @@ class TrayController:
             ip_addr = get_public_ip(quiet=True)
             if ip_addr:
                 self.public_ip = ip_addr
+                self._remember_ip(ip_addr, "refresh")
             status = get_status(cfg["ip"], cfg["user"], cfg["password"], quiet=True)
             self.wan_status = status
             if status == "Enabled":
@@ -618,6 +729,7 @@ class TrayController:
                 ip_addr = get_public_ip(quiet=True)
                 if ip_addr:
                     self.public_ip = ip_addr
+                    self._remember_ip(ip_addr, "enable")
                 self._refresh_ui("ready")
                 self._notify(APP_NAME, "WAN bağlantısı açıldı.")
             else:
@@ -892,6 +1004,158 @@ class TrayController:
             return None
         return snap if isinstance(snap, dict) else None
 
+    def _next_renew_text(self) -> str:
+        snap = self._watcher_snapshot()
+        if snap is None or not self.is_watcher_running() or snap.get("state") == "stopped":
+            return "Sonraki otomatik yenileme: İzleyici kapalı"
+        state = snap.get("state")
+        if state == "renewing":
+            return "Sonraki otomatik yenileme: Yenileme sürüyor..."
+        if snap.get("interval_renew_enabled") is False:
+            return "Sonraki otomatik yenileme: Kapalı"
+        value = snap.get("next_renew_in")
+        if value is None:
+            return "Sonraki otomatik yenileme: Hesaplanıyor"
+        try:
+            remaining = max(0.0, float(value))
+        except (TypeError, ValueError):
+            return "Sonraki otomatik yenileme: Hesaplanıyor"
+        return f"Sonraki otomatik yenileme: {format_duration_tr(remaining)}"
+
+    def _next_renew_short_text(self) -> str:
+        full = self._next_renew_text()
+        prefix = "Sonraki otomatik yenileme: "
+        if full.startswith(prefix):
+            return "Sonraki: " + full[len(prefix):]
+        return full
+
+    def _remember_ip(self, ip, source: str = "") -> None:
+        if not isinstance(ip, str) or not ip.strip() or ip.strip() == "Bilinmiyor":
+            return
+        try:
+            record_ip_history(ip, source=source)
+        except Exception:
+            pass
+
+    def _refresh_history_list(self, force: bool = False) -> None:
+        listbox = getattr(self, "_history_list", None)
+        if listbox is None:
+            return
+        try:
+            history = load_ip_history()
+        except Exception:
+            history = []
+        signature = tuple(
+            (e.get("ip"), e.get("last_seen"), e.get("count")) for e in history
+        )
+        if not force and signature == getattr(self, "_history_signature", None):
+            return
+        self._history_signature = signature
+        try:
+            listbox.delete(0, "end")
+            if not history:
+                listbox.insert("end", "Henüz kayıt yok")
+            else:
+                for entry in history[:10]:
+                    listbox.insert("end", format_history_line(entry))
+        except Exception:
+            pass
+
+    def on_show_logs(self, icon=None, item=None) -> None:
+        if not self._stop_event.is_set():
+            try:
+                self.root.after(0, self._open_log_window)
+            except Exception:
+                pass
+
+    def _open_log_window(self) -> None:
+        existing = getattr(self, "_log_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    self._refresh_log_window()
+                    return
+            except Exception:
+                pass
+
+        win = tk.Toplevel(self.root)
+        self._log_win = win
+        win.title(f"{APP_NAME} - Kayıtlar ve IP Geçmişi")
+        win.geometry("780x440")
+
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        btn_frame = ttk.Frame(frame)
+        btn_frame.pack(side="bottom", fill="x", pady=(8, 0))
+
+        text = tk.Text(frame, wrap="word", font=("Consolas", 9), state="disabled")
+        text.pack(side="top", fill="both", expand=True)
+        self._log_text = text
+
+        def on_close():
+            self._log_win = None
+            self._log_text = None
+            win.destroy()
+
+        ttk.Button(btn_frame, text="Yenile", command=self._refresh_log_window).pack(side="left")
+        ttk.Button(btn_frame, text="IP Geçmişini Temizle", command=self.on_clear_ip_history).pack(
+            side="left", padx=(8, 0)
+        )
+        ttk.Button(btn_frame, text="Kapat", command=on_close).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", on_close)
+
+        self._refresh_log_window()
+
+    def _refresh_log_window(self) -> None:
+        text = getattr(self, "_log_text", None)
+        if text is None:
+            return
+        secrets = self._watcher_secrets()
+        try:
+            history = load_ip_history()
+        except Exception:
+            history = []
+        history_lines = [
+            sanitize_log_text(format_history_detail(entry), secrets)
+            for entry in history
+        ]
+        if not history_lines:
+            history_lines = ["Henüz kayıtlı IP adresi yok."]
+        log_lines = [
+            sanitize_log_text(line, secrets) for line in read_recent_watcher_log(50)
+        ]
+        if not log_lines:
+            log_lines = ["Henüz izleyici kaydı yok."]
+        content = (
+            "=== GEÇMİŞ IP ADRESLERİ ===\n"
+            + "\n".join(history_lines)
+            + "\n\n=== SON İZLEYİCİ KAYITLARI ===\n"
+            + "\n".join(log_lines)
+        )
+        try:
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            text.insert("end", content)
+            text.configure(state="disabled")
+            text.see("end")
+        except Exception:
+            pass
+
+    def on_clear_ip_history(self) -> None:
+        try:
+            path = get_ip_history_path()
+            if path.exists():
+                path.unlink()
+        except Exception:
+            pass
+        self._history_signature = None
+        self._refresh_history_list(force=True)
+        self._refresh_log_window()
+
     def _watcher_state_key(self) -> str:
         snap = self._watcher_snapshot()
         if snap is None:
@@ -1079,6 +1343,11 @@ class TrayController:
                 new_ip = result.get("new_ip")
                 if isinstance(new_ip, str) and new_ip:
                     self.public_ip = new_ip
+                    event = result.get("event") if isinstance(result.get("event"), dict) else {}
+                    history_source = (
+                        "schedule" if event.get("source") == "schedule" else "opencode"
+                    )
+                    self._remember_ip(new_ip, history_source)
                 if result.get("internet_connected") is False:
                     self.wan_status = "Unknown"
                     self._refresh_ui("error")
@@ -1131,6 +1400,7 @@ class TrayController:
             ip_addr = get_public_ip(quiet=True)
             if ip_addr:
                 self.public_ip = ip_addr
+                self._remember_ip(ip_addr, "startup")
             self._refresh_ui("ready" if ip_addr else "error")
         except Exception:
             log_error("Startup background task failed", secrets=self._watcher_secrets())

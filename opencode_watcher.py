@@ -655,16 +655,34 @@ class OpenCodeLimitWatcher:
             last_event = self.last_event
             handled = self.events_handled
             finished = self.last_renew_finished
+            anchor = self._schedule_anchor
+        now = self._clock()
         running = self.is_running()
         if state == "stopped" and running:
             state = "watching"
         if state in ("watching", "fallback_log"):
-            if finished is not None and (self._clock() - finished) < float(self.config.cooldown_seconds):
+            if finished is not None and (now - finished) < float(self.config.cooldown_seconds):
                 state = "cooldown"
             elif self._fallback_active:
                 state = "fallback_log"
             else:
                 state = "watching"
+
+        interval_enabled = bool(self.config.interval_renew_enabled)
+        try:
+            interval_minutes = float(self.config.interval_renew_minutes)
+        except (TypeError, ValueError):
+            interval_minutes = 0.0
+        interval_seconds = self._interval_seconds()
+        next_renew_in: float | None = None
+        if interval_enabled and interval_seconds > 0:
+            next_renew_in = max(0.0, interval_seconds - (now - anchor))
+        next_renew_at: float | None = None
+        if next_renew_in is not None:
+            try:
+                next_renew_at = time.time() + next_renew_in
+            except Exception:
+                next_renew_at = None
         return {
             "state": state,
             "running": running,
@@ -672,6 +690,10 @@ class OpenCodeLimitWatcher:
             "last_result": dict(last_result) if isinstance(last_result, dict) else None,
             "last_renew_time": finished,
             "events_handled": handled,
+            "interval_renew_enabled": interval_enabled,
+            "interval_renew_minutes": interval_minutes,
+            "next_renew_in": next_renew_in,
+            "next_renew_at": next_renew_at,
         }
 
     # -- polling cycle -----------------------------------------------------
