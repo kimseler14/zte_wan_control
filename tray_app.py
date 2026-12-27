@@ -774,6 +774,7 @@ class TrayController:
             httpd.zte_password = self.config["password"]
             httpd.zte_delay = float(self.config["delay"])
             httpd.op_lock = self._op_lock
+            httpd.on_reconnect_result = self._on_api_reconnect_result
             self._api_server = httpd
             self._api_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
             self._api_thread.start()
@@ -984,6 +985,28 @@ class TrayController:
         win.geometry(f"+{x}+{y}")
 
     # -- OpenCode limit watcher -------------------------------------------
+
+    def _on_api_reconnect_result(self, result: dict) -> None:
+        if not isinstance(result, dict):
+            return
+        try:
+            if result.get("success"):
+                new_ip = result.get("new_ip")
+                if isinstance(new_ip, str) and new_ip:
+                    self.public_ip = new_ip
+                    self._remember_ip(new_ip, "api")
+                if result.get("internet_connected") is False:
+                    self.wan_status = "Unknown"
+                else:
+                    self.wan_status = "Enabled"
+            else:
+                self.wan_status = "Error"
+            try:
+                self.root.after(0, lambda: self._refresh_ui())
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def _watcher_secrets(self) -> tuple[str, ...]:
         cfg = getattr(self, "config", None)

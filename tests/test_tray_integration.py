@@ -623,6 +623,26 @@ class TestRemainingTimeHistoryAndLogs(TrayTestCase):
         self.assertNotIn(SENTINEL, content)
         self.assertIn("***", content)
 
+    def test_api_reconnect_result_updates_panel_and_history(self):
+        controller = make_controller(with_root=True)
+        controller._refresh_ui = lambda state=None: None
+        controller._on_api_reconnect_result(
+            {
+                "success": True,
+                "old_ip": "1.1.1.1",
+                "new_ip": "4.4.4.4",
+                "ip_changed": True,
+                "internet_connected": True,
+                "error_kind": None,
+            }
+        )
+        self.assertEqual(controller.public_ip, "4.4.4.4")
+        self.assertEqual(controller.wan_status, "Enabled")
+        history = cs.load_ip_history()
+        self.assertEqual(history[0]["ip"], "4.4.4.4")
+        self.assertEqual(history[0]["last_source"], "api")
+        self.assertTrue(controller.root.after_calls)
+
     def test_clear_ip_history_removes_file_and_updates_list(self):
         cs.record_ip_history("1.1.1.1", source="startup", when=1000.0)
         controller = make_controller(with_root=True)

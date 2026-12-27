@@ -512,6 +512,34 @@ class TestApiHandler(unittest.TestCase):
             status, body = self._get(port, "/disable", method="POST")
         self.assertFalse(body["success"])
 
+    def test_reconnect_notifies_tray_callback(self):
+        httpd, port = self._start_server()
+        seen = []
+        httpd.on_reconnect_result = seen.append
+        full = {
+            "success": True,
+            "old_ip": "1.1.1.1",
+            "new_ip": "2.2.2.2",
+            "ip_changed": True,
+            "internet_connected": True,
+            "error_kind": None,
+        }
+        with mock.patch.object(zwc, "reconnect_wan", return_value=full):
+            status, body = self._get(port, "/reconnect", method="POST")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["new_ip"], "2.2.2.2")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["new_ip"], "2.2.2.2")
+
+        def boom(_result):
+            raise RuntimeError("callback failed")
+
+        httpd.on_reconnect_result = boom
+        with mock.patch.object(zwc, "reconnect_wan", return_value=full):
+            status, body = self._get(port, "/reconnect", method="POST")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["success"])
+
     def test_not_found_returns_404_json(self):
         _, port = self._start_server()
         with self.assertRaises(urllib.error.HTTPError) as ctx:

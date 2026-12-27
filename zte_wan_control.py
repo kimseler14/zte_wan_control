@@ -536,6 +536,12 @@ class ZTEAPIHandler(BaseHTTPRequestHandler):
             self._send_response(success)
         elif parsed.path == '/reconnect':
             result = reconnect_wan(self.server.zte_ip, self.server.zte_user, self.server.zte_password, self.server.zte_delay, quiet=True)
+            callback = getattr(self.server, "on_reconnect_result", None)
+            if callable(callback):
+                try:
+                    callback(result)
+                except Exception:
+                    pass
             self._send_response(result.get("success", False), result)
         else:
             self._send_response(False, {"error": "Not found"}, 404)
